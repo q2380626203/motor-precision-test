@@ -1,6 +1,7 @@
 import serial
 import time
 import sys
+import threading
 
 
 class TamagawaEncoderReader:
@@ -9,9 +10,15 @@ class TamagawaEncoderReader:
         self.baudrate = baudrate
         self.resolution = 2 ** 23  # 23位分辨率 (8388608)
         self.ser = None
+        self.is_connected = False
+        self._lock = threading.Lock()  # 用于线程同步
 
     def connect(self):
         """连接到串口"""
+        # 如果已经连接，先断开
+        if self.is_connected:
+            self.disconnect()
+            
         try:
             self.ser = serial.Serial(
                 port=self.port,
@@ -21,12 +28,33 @@ class TamagawaEncoderReader:
                 stopbits=serial.STOPBITS_ONE,
                 timeout=0.1  # 100ms超时
             )
+            self.is_connected = True
             print(f"已连接到 {self.ser.name}, 波特率 {self.baudrate}")
             print("开始读取23位绝对值编码器数据...")
             return True
         except serial.SerialException as e:
-            print(f"连接失败: {str(e)}")
+            error_msg = str(e)
+            if "PermissionError" in error_msg or "拒绝访问" in error_msg:
+                print(f"连接失败: 串口 {self.port} 被占用或权限不足")
+                print("请检查:")
+                print("1. 串口号是否正确")
+                print("2. 串口是否被其他程序占用")
+                print("3. 是否有足够的权限访问串口")
+            else:
+                print(f"连接失败: {error_msg}")
+            self.is_connected = False
             return False
+    
+    def disconnect(self):
+        """断开串口连接"""
+        if self.ser and self.ser.is_open:
+            try:
+                self.ser.close()
+                print(f"已断开串口 {self.port}")
+            except Exception as e:
+                print(f"断开串口时出错: {str(e)}")
+        self.ser = None
+        self.is_connected = False
 
     def calculate_bcc(self, data):
         """计算BCC校验(异或校验)"""
@@ -62,25 +90,35 @@ class TamagawaEncoderReader:
         return position, counting_error
 
     def read_position(self):
-        """读取当前位置"""
+        """读取当前位置（线程安全）"""
+        with self._lock:
+            if not self.ser or not self.ser.is_open:
+                raise RuntimeError("串口未连接")
+
+            # 发送读取命令
+            self.ser.write(bytes([0x02]))
+
+            # 读取响应 (6字节)
+            response = self.ser.read(6)
+
+            if len(response) == 0:
+                raise TimeoutError("未收到响应")
+
+            position, counting_error = self.parse_response(response)
+
+            # 计算角度
+            angle = position * 360.0 / self.resolution
+
+            return position, angle, counting_error
+
+    def read_angle(self):
+        """读取当前角度（兼容性方法）"""
         if not self.ser or not self.ser.is_open:
             raise RuntimeError("串口未连接")
-
-        # 发送读取命令
-        self.ser.write(bytes([0x02]))
-
-        # 读取响应 (6字节)
-        response = self.ser.read(6)
-
-        if len(response) == 0:
-            raise TimeoutError("未收到响应")
-
-        position, counting_error = self.parse_response(response)
-
-        # 计算角度
-        angle = position * 360.0 / self.resolution
-
-        return position, angle, counting_error
+        _, angle, counting_error = self.read_position()
+        if counting_error:
+            raise RuntimeError("编码器计数错误")
+        return angle
 
     def run(self):
         """主运行循环"""
@@ -112,7 +150,7 @@ class TamagawaEncoderReader:
 
 if __name__ == "__main__":
     # 配置参数
-    PORT = 'COM21'  # 更改为您的串口号
+    PORT = 'COM43'  # 更改为您的串口号
 
     # 创建并运行读取器
     reader = TamagawaEncoderReader(PORT)

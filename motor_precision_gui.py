@@ -43,7 +43,7 @@ class MotorPrecisionGUI:
         
         # 实时统计数据
         self.previous_angle = None  # 用于计算实际步长
-        self.error_count = 0  # 误差>0.01次数统计
+        self.error_count = 0  # 误差>0.1次数统计
         
         # 创建界面
         self.create_widgets()
@@ -247,7 +247,7 @@ class MotorPrecisionGUI:
         self.angle_error = tk.StringVar(value="--")
         ttk.Label(data_grid, textvariable=self.angle_error, foreground="green").grid(row=1, column=1, sticky=tk.W, padx=(0, 15))
         
-        ttk.Label(data_grid, text="误差>0.01次数:").grid(row=1, column=2, sticky=tk.W, padx=(0, 5))
+        ttk.Label(data_grid, text="误差>0.1次数:").grid(row=1, column=2, sticky=tk.W, padx=(0, 5))
         self.error_count_var = tk.StringVar(value="0")
         ttk.Label(data_grid, textvariable=self.error_count_var, foreground="orange").grid(row=1, column=3, sticky=tk.W, padx=(0, 15))
         
@@ -274,11 +274,11 @@ class MotorPrecisionGUI:
         
         # 设置固定的坐标轴范围
         self.ax.set_xlim(0, 360)  # x轴固定0到360度
-        self.ax.set_ylim(-0.01, 0.01)  # y轴固定-0.01到0.01度
+        self.ax.set_ylim(-0.1, 0.1)  # y轴固定-0.1到0.1度
         
         # 初始化两条线条
-        self.angle_error_line, = self.ax.plot([], [], 'b-', linewidth=2, label='角度变化误差')
-        self.cumulative_error_line, = self.ax.plot([], [], 'gray', linewidth=2, label='累积误差')
+        self.angle_error_line, = self.ax.plot([], [], 'b-', linewidth=1, label='角度变化误差')
+        self.cumulative_error_line, = self.ax.plot([], [], 'gray', linewidth=1, alpha=0.7, label='累积误差')
         self.ax.legend()
         
         self.canvas = FigureCanvasTkAgg(self.fig, plot_frame)
@@ -457,8 +457,7 @@ class MotorPrecisionGUI:
                 self.stop_button.config(state=tk.DISABLED)
                 return
             
-            # 停止实时读取，避免冲突
-            self.stop_real_time_reading()
+            # 保持实时角度显示运行，与测试共享编码器连接
             
             # 创建测试器，使用已连接的实例
             self.tester = CustomMotorPrecisionTester(
@@ -468,6 +467,7 @@ class MotorPrecisionGUI:
                 internal_motor_param=internal_motor_param,
                 user_description=user_description,
                 test_positions=positions,
+                step_interval=step_interval,
                 gui_callback=self.update_from_test,
                 motor_controller=self.motor_controller,
                 encoder_reader=self.encoder_reader
@@ -513,9 +513,7 @@ class MotorPrecisionGUI:
             except Exception as e:
                 self.logger.error(f"自动生成测试报告失败: {str(e)}")
         
-        # 重新启动实时读取
-        if self.encoder_connected:
-            self.start_real_time_reading()
+        # 实时读取一直保持运行，无需重新启动
         
     def stop_test(self):
         """停止测试"""
@@ -523,6 +521,13 @@ class MotorPrecisionGUI:
             self.logger.info("正在停止测试...")
             self.tester.stop_test()  # 调用测试器的停止方法
             self.is_testing = False
+            
+            # 实时角度显示一直保持运行，无需恢复
+                
+            # 更新按钮状态
+            if self.esp32_connected and self.encoder_connected:
+                self.start_button.config(state=tk.NORMAL)
+            self.stop_button.config(state=tk.DISABLED)
             
     def update_from_test(self, position, angle, error=None, progress=None):
         """从测试线程接收更新"""
@@ -544,23 +549,34 @@ class MotorPrecisionGUI:
             if self.start_angle is None:
                 self.start_angle = angle
             
+            # 总是记录误差数据，包括第一个点的0误差
             if error is not None:
+                print(f"DEBUG: 收到误差数据 - position: {position}, angle: {angle:.3f}, error: {error:.3f}")
                 self.angle_error.set(f"{error:.3f}°")
                 self.real_time_data['errors'].append(error)
                 
-                # 实时统计误差>0.01次数
-                if abs(error) > 0.01:
+                # 实时统计误差>0.1次数（跳过第一个点的0误差）
+                if abs(error) > 0.1 and len(self.real_time_data['errors']) > 1:
                     self.error_count += 1
                     self.error_count_var.set(str(self.error_count))
+            else:
+                print(f"DEBUG: 收到空误差数据 - position: {position}, angle: {angle:.3f}, error: None")
+                # 第一个点没有误差数据，不添加到errors数组
+                self.angle_error.set("--")
             
-            # 计算累积误差
-            if len(self.real_time_data['positions']) > 0:
-                # 理论总角度变化
-                start_pos = self.real_time_data['positions'][0]
-                theoretical_total_change = (position - start_pos) * (360 / float(self.reduction_ratio.get()) / 8)
-                # 累积误差 = 当前实际角度 - (起始角度 + 理论总角度变化)
-                cumulative_error = angle - (self.start_angle + theoretical_total_change)
+            # 计算累积误差（角度变化误差的累加）
+            if error is not None:
+                # 如果有角度变化误差，累加到累积误差中
+                if len(self.real_time_data['cumulative_errors']) > 0:
+                    # 累积误差 = 前一个累积误差 + 当前角度变化误差
+                    cumulative_error = self.real_time_data['cumulative_errors'][-1] + error
+                else:
+                    # 第一个有误差的点，累积误差就是当前误差
+                    cumulative_error = error
                 self.real_time_data['cumulative_errors'].append(cumulative_error)
+            else:
+                # 第一个点没有角度变化误差，累积误差为0
+                self.real_time_data['cumulative_errors'].append(0.0)
                 
             self.real_time_data['positions'].append(position)
             self.real_time_data['angles'].append(angle)
@@ -585,35 +601,36 @@ class MotorPrecisionGUI:
             cumulative_errors = self.real_time_data['cumulative_errors']
             
             # 更新角度变化误差曲线（跳过第一个点，因为第一个点没有误差）
-            if len(errors) > 0 and len(angles) > 1:
-                angle_error_x = angles[1:]  # 跳过第一个点
-                self.angle_error_line.set_data(angle_error_x, errors)
+            print(f"DEBUG: 数组长度 - angles: {len(angles)}, errors: {len(errors)}, cumulative_errors: {len(cumulative_errors)}")
+            if len(errors) > 0:
+                print(f"DEBUG: errors内容: {errors}")
+            if len(errors) > 0 and len(angles) > len(errors):
+                # errors数组比angles数组少1个元素（第一个点没有误差）
+                angle_error_x = angles[1:len(errors)+1]  # 从第二个角度开始，匹配误差数据长度
+                print(f"DEBUG: 蓝色曲线数据 - X: {angle_error_x}, Y: {errors}")
+                if len(angle_error_x) == len(errors):
+                    self.angle_error_line.set_data(angle_error_x, errors)
+                    print(f"DEBUG: 蓝色曲线已更新！")
+                else:
+                    print(f"DEBUG: 蓝色曲线长度不匹配 - X: {len(angle_error_x)}, Y: {len(errors)}")
+            else:
+                print(f"DEBUG: 蓝色曲线条件不满足 - errors长度: {len(errors)}, angles长度: {len(angles)}, 条件: {len(angles) > len(errors)}")
             
             # 更新累积误差曲线
-            if len(cumulative_errors) > 0:
-                cumulative_error_x = angles[:len(cumulative_errors)]
-                self.cumulative_error_line.set_data(cumulative_error_x, cumulative_errors)
+            if len(cumulative_errors) > 0 and len(angles) >= len(cumulative_errors):
+                cumulative_error_x = angles[:len(cumulative_errors)]  # 确保长度匹配
+                if len(cumulative_error_x) == len(cumulative_errors):
+                    self.cumulative_error_line.set_data(cumulative_error_x, cumulative_errors)
             
-            # 动态调整坐标轴范围以确保两条曲线都清晰可见
-            all_errors = []
-            if len(errors) > 0:
-                all_errors.extend(errors)
-            if len(cumulative_errors) > 0:
-                all_errors.extend(cumulative_errors)
-                
-            if all_errors:
-                error_min = min(all_errors)
-                error_max = max(all_errors)
-                error_range = error_max - error_min
-                margin = max(0.001, error_range * 0.1)  # 至少1毫度的边距
-                self.ax.set_ylim(error_min - margin, error_max + margin)
-            else:
-                self.ax.set_ylim(-0.01, 0.01)  # 默认范围
+            # 固定Y轴范围为±0.1度，便于观察误差变化
+            self.ax.set_ylim(-0.1, 0.1)
             
             # 固定x轴范围
             self.ax.set_xlim(0, 360)  # x轴固定0到360度
                 
+            # 强制刷新画布
             self.canvas.draw()
+            self.canvas.flush_events()
             
         except Exception as e:
             self.logger.error(f"更新图形失败: {str(e)}")
@@ -746,21 +763,28 @@ class MotorPrecisionGUI:
         # 连接编码器
         try:
             self.encoder_reader = TamagawaEncoderReader(self.encoder_port.get())
-            # 尝试读取测试
-            angle = self.encoder_reader.read_angle()
-            if angle is not None:
-                self.encoder_connected = True
-                self.encoder_status.set("已连接")
-                self.encoder_status_label.config(foreground="green")
-                self.logger.info(f"编码器连接成功: {self.encoder_port.get()}")
-                
-                # 启动实时角度读取
-                self.start_real_time_reading()
+            # 先建立串口连接
+            if self.encoder_reader.connect():
+                # 尝试读取测试
+                angle = self.encoder_reader.read_angle()
+                if angle is not None:
+                    self.encoder_connected = True
+                    self.encoder_status.set("已连接")
+                    self.encoder_status_label.config(foreground="green")
+                    self.logger.info(f"编码器连接成功: {self.encoder_port.get()}")
+                    
+                    # 启动实时角度读取
+                    self.start_real_time_reading()
+                else:
+                    self.encoder_connected = False
+                    self.encoder_status.set("连接失败")
+                    self.encoder_status_label.config(foreground="red")
+                    self.logger.error("编码器连接失败: 无法读取角度")
             else:
                 self.encoder_connected = False
                 self.encoder_status.set("连接失败")
                 self.encoder_status_label.config(foreground="red")
-                self.logger.error("编码器连接失败: 无法读取角度")
+                self.logger.error("编码器串口连接失败")
         except Exception as e:
             self.encoder_connected = False
             self.encoder_status.set("连接错误")
@@ -804,7 +828,7 @@ class MotorPrecisionGUI:
         # 断开编码器连接
         if self.encoder_reader:
             try:
-                self.encoder_reader.close()
+                self.encoder_reader.disconnect()
                 self.encoder_reader = None
                 self.encoder_connected = False
                 self.encoder_status.set("未连接")
@@ -874,7 +898,7 @@ class MotorPrecisionGUI:
             defaultextension=".csv",
             filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
             title="保存测试数据",
-            initialvalue=default_filename
+            initialfile=default_filename
         )
         
         if filename:
@@ -916,18 +940,21 @@ class MotorPrecisionGUI:
                     self.real_time_data['positions'].append(position)
                     self.real_time_data['angles'].append(angle)
                     
-                    # 计算累积误差
+                    # 计算角度变化误差和累积误差
                     if i > 0:
-                        start_pos = float(self.test_results[0]['position'])
-                        theoretical_total_change = (position - start_pos) * (360 / float(self.reduction_ratio.get()) / float(self.internal_motor_param.get()))
-                        cumulative_error = angle - (self.start_angle + theoretical_total_change)
-                        self.real_time_data['cumulative_errors'].append(cumulative_error)
-                        
-                        # 计算角度变化误差
+                        # 计算角度变化误差，使用步长间隔参数
                         actual_change = angle - float(self.test_results[i-1]['actual_angle'])
-                        theoretical_step = 0.8 * (360 / float(self.reduction_ratio.get()) / float(self.internal_motor_param.get()))
+                        step_interval = float(self.step_interval.get())
+                        theoretical_step = step_interval * (360 / float(self.reduction_ratio.get()) / float(self.internal_motor_param.get()))
                         error = actual_change - theoretical_step
                         self.real_time_data['errors'].append(error)
+                        
+                        # 累积误差 = 前一个累积误差 + 当前角度变化误差
+                        if len(self.real_time_data['cumulative_errors']) > 0:
+                            cumulative_error = self.real_time_data['cumulative_errors'][-1] + error
+                        else:
+                            cumulative_error = error
+                        self.real_time_data['cumulative_errors'].append(cumulative_error)
                     else:
                         # 第一个点的累积误差为0
                         self.real_time_data['cumulative_errors'].append(0.0)
@@ -971,28 +998,37 @@ class MotorPrecisionGUI:
             return
         
         try:
-            # 设置中文字体
-            plt.rcParams['font.sans-serif'] = ['SimHei', 'DejaVu Sans']
+            # 设置中文字体，修复乱码问题
+            import matplotlib.font_manager as fm
+            
+            # 尝试多种中文字体
+            chinese_fonts = ['SimHei', 'Microsoft YaHei', 'WenQuanYi Micro Hei', 'DejaVu Sans']
+            available_font = None
+            
+            # 查找系统可用的中文字体
+            for font_name in chinese_fonts:
+                try:
+                    font_prop = fm.FontProperties(fname=fm.findfont(fm.FontProperties(family=[font_name])))
+                    if font_prop.get_name() != 'DejaVu Sans' or font_name == 'DejaVu Sans':
+                        available_font = font_name
+                        break
+                except:
+                    continue
+            
+            if available_font:
+                plt.rcParams['font.sans-serif'] = [available_font]
+            else:
+                # 如果没有中文字体，使用默认字体
+                plt.rcParams['font.sans-serif'] = ['DejaVu Sans']
+            
             plt.rcParams['axes.unicode_minus'] = False
             
-            # 创建图形，使用4个子图布局
-            fig = plt.figure(figsize=(16, 12))
+            # 创建图形，使用单一曲线图布局，信息显示在图上
+            fig = plt.figure(figsize=(14, 8))
             
-            # 子图1：绘制曲线（左上）
-            ax1 = plt.subplot(2, 2, 1)
-            self._plot_curves(ax1)
-            
-            # 子图2：测试参数表格（右上）
-            ax2 = plt.subplot(2, 2, 2)
-            self._plot_parameters_table(ax2)
-            
-            # 子图3：实时数据统计汇总（左下）
-            ax3 = plt.subplot(2, 2, 3)
-            self._plot_statistics_summary(ax3)
-            
-            # 子图4：用户说明文本（右下）
-            ax4 = plt.subplot(2, 2, 4)
-            self._plot_user_description(ax4)
+            # 单一曲线图，占据整个空间
+            ax = fig.add_subplot(111)
+            self._plot_curves_with_overlay_info(ax)
             
             # 设置整体标题
             user_desc = self.user_description.get().strip() or "测试"
@@ -1021,7 +1057,7 @@ class MotorPrecisionGUI:
                     defaultextension=".png",
                     filetypes=[("PNG files", "*.png"), ("All files", "*.*")],
                     title="保存测试报告",
-                    initialvalue=default_filename
+                    initialfile=default_filename
                 )
                 
                 if filename:
@@ -1045,6 +1081,175 @@ class MotorPrecisionGUI:
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         return f"{timestamp}_{user_desc_clean}.png"
     
+    def _plot_curves_with_info(self, ax):
+        """绘制增强的曲线图，包含信息"""
+        angles = self.real_time_data['angles']
+        errors = self.real_time_data['errors']
+        cumulative_errors = self.real_time_data['cumulative_errors']
+        
+        # 绘制角度变化误差曲线（跳过第一个点）
+        if len(errors) > 0 and len(angles) > len(errors):
+            angle_error_x = angles[1:len(errors)+1]  # 确保x和y数组长度一致
+            if len(angle_error_x) == len(errors):
+                ax.plot(angle_error_x, errors, 'b-', linewidth=2, label='角度变化误差', alpha=0.8)
+        
+        # 绘制累积误差曲线（灰色）
+        if len(cumulative_errors) > 0 and len(angles) >= len(cumulative_errors):
+            cumulative_error_x = angles[:len(cumulative_errors)]
+            if len(cumulative_error_x) == len(cumulative_errors):
+                ax.plot(cumulative_error_x, cumulative_errors, 'gray', linewidth=2, label='累积误差', alpha=0.8)
+        
+        ax.set_xlabel('实际角度 (°)', fontsize=12)
+        ax.set_ylabel('角度误差 (°)', fontsize=12)
+        ax.set_title('实时角度误差曲线', fontsize=14, fontweight='bold')
+        ax.grid(True, alpha=0.3)
+        ax.axhline(y=0, color='k', linestyle='--', alpha=0.5)
+        ax.legend(fontsize=10)
+        
+        # 设置坐标轴范围
+        ax.set_xlim(0, 360)
+        if len(errors + cumulative_errors) > 0:
+            all_errors = errors + cumulative_errors
+            error_range = max(all_errors) - min(all_errors) if all_errors else 0.1
+            margin = max(0.001, error_range * 0.1)
+            ax.set_ylim(min(all_errors) - margin, max(all_errors) + margin)
+    
+    def _plot_curves_with_overlay_info(self, ax):
+        """绘制曲线图，并在图上叠加显示信息"""
+        angles = self.real_time_data['angles']
+        errors = self.real_time_data['errors']
+        cumulative_errors = self.real_time_data['cumulative_errors']
+        
+        # 绘制角度变化误差曲线（跳过第一个点）
+        if len(errors) > 0 and len(angles) > len(errors):
+            angle_error_x = angles[1:len(errors)+1]  # 确保x和y数组长度一致
+            if len(angle_error_x) == len(errors):
+                ax.plot(angle_error_x, errors, 'b-', linewidth=2, label='角度变化误差', alpha=0.8)
+        
+        # 绘制累积误差曲线（灰色）
+        if len(cumulative_errors) > 0 and len(angles) >= len(cumulative_errors):
+            cumulative_error_x = angles[:len(cumulative_errors)]
+            if len(cumulative_error_x) == len(cumulative_errors):
+                ax.plot(cumulative_error_x, cumulative_errors, 'gray', linewidth=2, label='累积误差', alpha=0.8)
+        
+        ax.set_xlabel('实际角度 (°)', fontsize=12)
+        ax.set_ylabel('角度误差 (°)', fontsize=12)
+        ax.set_title('实时角度误差曲线', fontsize=14, fontweight='bold')
+        ax.grid(True, alpha=0.3)
+        ax.axhline(y=0, color='k', linestyle='--', alpha=0.5)
+        ax.legend(fontsize=10, loc='upper left')
+        
+        # 设置坐标轴范围
+        ax.set_xlim(0, 360)
+        if len(errors + cumulative_errors) > 0:
+            all_errors = errors + cumulative_errors
+            error_range = max(all_errors) - min(all_errors) if all_errors else 0.1
+            margin = max(0.001, error_range * 0.1)
+            ax.set_ylim(min(all_errors) - margin, max(all_errors) + margin)
+        
+        # 在图上叠加显示信息
+        self._add_info_overlay(ax)
+    
+    def _add_info_overlay(self, ax):
+        """在曲线图上添加信息叠加"""
+        # 准备所有信息文本
+        info_lines = []
+        
+        # 测试参数
+        info_lines.append("测试参数:")
+        info_lines.append(f"  减速比: {self.reduction_ratio.get()}")
+        info_lines.append(f"  内部电机参数: {self.internal_motor_param.get()}")
+        info_lines.append("")
+        
+        # 统计数据
+        errors = self.real_time_data['errors']
+        cumulative_errors = self.real_time_data['cumulative_errors']
+        
+        info_lines.append("统计数据:")
+        info_lines.append(f"  测试点数: {len(self.real_time_data['angles'])}")
+        info_lines.append(f"  误差>0.1次数: {self.error_count}")
+        
+        if errors:
+            max_error = max([abs(e) for e in errors])
+            avg_error = sum([abs(e) for e in errors]) / len(errors)
+            info_lines.append(f"  最大角度误差: {max_error:.4f}°")
+            info_lines.append(f"  平均角度误差: {avg_error:.4f}°")
+        
+        if cumulative_errors:
+            max_cum_error = max([abs(e) for e in cumulative_errors])
+            final_cum_error = cumulative_errors[-1] if cumulative_errors else 0
+            info_lines.append(f"  最大累积误差: {max_cum_error:.4f}°")
+            info_lines.append(f"  最终累积误差: {final_cum_error:.4f}°")
+        
+        # 用户说明（如果有）
+        user_desc = self.user_description.get().strip()
+        if user_desc and user_desc != "测试":
+            info_lines.append("")
+            info_lines.append("用户说明:")
+            # 自动换行处理长文本
+            import textwrap
+            wrapped_lines = textwrap.wrap(user_desc, width=30)
+            for line in wrapped_lines:
+                info_lines.append(f"  {line}")
+        
+        # 在图的右上角显示信息
+        info_text = '\n'.join(info_lines)
+        ax.text(0.98, 0.98, info_text, ha='right', va='top', 
+                fontsize=9, 
+                bbox=dict(boxstyle="round,pad=0.5", facecolor='white', alpha=0.8, edgecolor='gray'),
+                transform=ax.transAxes)
+    
+    def _plot_combined_info(self, ax):
+        """绘制合并的信息区域"""
+        ax.axis('off')  # 隐藏坐标轴
+        
+        # 准备所有信息文本
+        info_text = []
+        
+        # 测试参数
+        info_text.append("【测试参数】")
+        info_text.append(f"外部减速比: {self.reduction_ratio.get()}")
+        info_text.append(f"内部电机参数: {self.internal_motor_param.get()}")
+        info_text.append("")
+        
+        # 统计数据
+        errors = self.real_time_data['errors']
+        cumulative_errors = self.real_time_data['cumulative_errors']
+        
+        info_text.append("【统计数据】")
+        info_text.append(f"测试点数: {len(self.real_time_data['angles'])}")
+        info_text.append(f"误差>0.1次数: {self.error_count}")
+        
+        if errors:
+            max_error = max([abs(e) for e in errors])
+            avg_error = sum([abs(e) for e in errors]) / len(errors)
+            info_text.append(f"最大角度误差: {max_error:.4f}°")
+            info_text.append(f"平均角度误差: {avg_error:.4f}°")
+        
+        if cumulative_errors:
+            max_cum_error = max([abs(e) for e in cumulative_errors])
+            final_cum_error = cumulative_errors[-1] if cumulative_errors else 0
+            info_text.append(f"最大累积误差: {max_cum_error:.4f}°")
+            info_text.append(f"最终累积误差: {final_cum_error:.4f}°")
+        
+        info_text.append("")
+        
+        # 用户说明
+        user_desc = self.user_description.get().strip()
+        if user_desc and user_desc != "测试":
+            info_text.append("【用户说明】")
+            # 自动换行处理长文本
+            import textwrap
+            wrapped_lines = textwrap.wrap(user_desc, width=20)
+            info_text.extend(wrapped_lines)
+        
+        # 在ax上显示文本
+        full_text = '\n'.join(info_text)
+        ax.text(0.05, 0.95, full_text, ha='left', va='top', 
+                fontsize=9, family='monospace',
+                bbox=dict(boxstyle="round,pad=0.3", facecolor='lightblue', alpha=0.1),
+                transform=ax.transAxes)
+    
     def _plot_curves(self, ax):
         """绘制曲线图"""
         angles = self.real_time_data['angles']
@@ -1052,14 +1257,16 @@ class MotorPrecisionGUI:
         cumulative_errors = self.real_time_data['cumulative_errors']
         
         # 绘制角度变化误差曲线（跳过第一个点）
-        if len(errors) > 0 and len(angles) > 1:
-            angle_error_x = angles[1:]
-            ax.plot(angle_error_x, errors, 'b-', linewidth=2, label='角度变化误差', alpha=0.8)
+        if len(errors) > 0 and len(angles) > len(errors):
+            angle_error_x = angles[1:len(errors)+1]  # 确保x和y数组长度一致
+            if len(angle_error_x) == len(errors):
+                ax.plot(angle_error_x, errors, 'b-', linewidth=2, label='角度变化误差', alpha=0.8)
         
-        # 绘制累积误差曲线
-        if len(cumulative_errors) > 0:
+        # 绘制累积误差曲线（改为灰色）
+        if len(cumulative_errors) > 0 and len(angles) >= len(cumulative_errors):
             cumulative_error_x = angles[:len(cumulative_errors)]
-            ax.plot(cumulative_error_x, cumulative_errors, 'r-', linewidth=2, label='累积误差', alpha=0.8)
+            if len(cumulative_error_x) == len(cumulative_errors):
+                ax.plot(cumulative_error_x, cumulative_errors, 'gray', linewidth=2, label='累积误差', alpha=0.8)
         
         ax.set_xlabel('实际角度 (°)')
         ax.set_ylabel('角度误差 (°)')
@@ -1080,17 +1287,11 @@ class MotorPrecisionGUI:
         """绘制测试参数表格"""
         ax.axis('off')  # 隐藏坐标轴
         
-        # 准备参数数据
+        # 准备参数数据（简化显示）
         params_data = [
             ['参数名称', '数值'],
             ['外部减速比', f"{self.reduction_ratio.get()}"],
-            ['内部电机参数', f"{self.internal_motor_param.get()}"],
-            ['起始位置', f"{self.start_pos.get()}"],
-            ['目标角度范围', f"{self.target_angle_range.get()}°"],
-            ['步长间隔', f"{self.step_interval.get()}"],
-            ['ESP32 IP', f"{self.esp32_ip.get()}"],
-            ['编码器串口', f"{self.encoder_port.get()}"],
-            ['测试点数', f"{len(self.real_time_data['angles'])}"]
+            ['内部电机参数', f"{self.internal_motor_param.get()}"]
         ]
         
         # 创建表格
@@ -1122,7 +1323,7 @@ class MotorPrecisionGUI:
         stats_data = [
             ['统计项目', '数值'],
             ['测试点数', f"{len(self.real_time_data['angles'])}"],
-            ['误差>0.01次数', f"{self.error_count}"]
+            ['误差>0.1次数', f"{self.error_count}"]
         ]
         
         if errors:
@@ -1199,8 +1400,8 @@ class CustomMotorPrecisionTester(MotorPrecisionTester):
     """自定义的电机精度测试器，支持GUI回调"""
     
     def __init__(self, encoder_port, esp32_ip, reduction_ratio, internal_motor_param, user_description, 
-                 test_positions, gui_callback=None, motor_controller=None, encoder_reader=None):
-        super().__init__(encoder_port, esp32_ip, reduction_ratio, internal_motor_param, enable_plot=False)
+                 test_positions, step_interval=0.8, gui_callback=None, motor_controller=None, encoder_reader=None):
+        super().__init__(encoder_port, esp32_ip, reduction_ratio, internal_motor_param, enable_plot=False, step_interval=step_interval)
         self.test_positions = test_positions
         self.gui_callback = gui_callback
         self.user_description = user_description
@@ -1209,14 +1410,89 @@ class CustomMotorPrecisionTester(MotorPrecisionTester):
         if motor_controller is not None:
             self.motor_controller = motor_controller
         if encoder_reader is not None:
-            self.encoder = encoder_reader
+            self.encoder_reader = encoder_reader
         
+    def run_test(self):
+        """重写测试方法，跳过编码器连接步骤"""
+        import time
+        import matplotlib.pyplot as plt
+        from motor_precision_test import logger
+        
+        logger.info("=== 开始电机精度测试 ===")
+        logger.info(f"减速比: {self.reduction_ratio}, 内部电机参数: {self.internal_motor_param}, 步长间隔: {self.step_interval}, 理论步长: {self.theoretical_step:.5f}°")
+        logger.info(f"测试位置点: {len(self.test_positions)}个点")
+        
+        # 设置动态绘图
+        self.setup_dynamic_plot()
+        
+        # 跳过编码器连接，因为GUI已经连接了
+        # 检查编码器是否已连接
+        if not self.encoder_reader or not self.encoder_reader.is_connected:
+            logger.error("编码器未连接")
+            return False
+        
+        # 清除电机错误
+        self.motor_controller.clear_errors()
+        time.sleep(1)
+        
+        try:
+            # 逐个测试每个位置
+            for i, position in enumerate(self.test_positions):
+                # 检查是否需要停止
+                if self.stop_requested:
+                    logger.info("测试被用户停止")
+                    break
+                    
+                logger.info(f"\n进度: {i+1}/{len(self.test_positions)}")
+                
+                result = self.test_single_position(position)
+                if result:
+                    self.test_results.append(result)
+                else:
+                    logger.warning(f"位置 {position} 测试失败，跳过")
+                
+                # 检查是否需要停止（在等待间隔前再次检查）
+                if self.stop_requested:
+                    logger.info("测试被用户停止")
+                    break
+                
+                # 测试间隔
+                if i < len(self.test_positions) - 1:
+                    time.sleep(2)
+            
+            # 保存测试结果（即使被停止也要保存已有结果）
+            if self.test_results:
+                self.save_results()
+                self.print_summary()
+            
+            if self.stop_requested:
+                logger.info("=== 精度测试被停止 ===")
+                return False
+            else:
+                logger.info("=== 精度测试完成 ===")
+                return True
+                
+        except KeyboardInterrupt:
+            logger.info("测试被用户中断")
+            return False
+        except Exception as e:
+            logger.error(f"测试过程中发生错误: {str(e)}")
+            return False
+        finally:
+            # 确保电机失能
+            self.motor_controller.disable_motor()
+            # 不关闭编码器连接，因为GUI还要使用
+            # 保持绘图窗口打开
+            if self.enable_plot:
+                plt.ioff()  # 关闭交互模式
+                plt.show()  # 保持窗口显示
+
     def test_single_position(self, position):
         """重写单个位置测试方法，添加GUI回调"""
         result = super().test_single_position(position)
         
         if result and self.gui_callback:
-            error = 0
+            error = None
             if len(self.actual_angles) > 1:
                 actual_change = self.actual_angles[-1] - self.actual_angles[-2]
                 error = actual_change - self.theoretical_step

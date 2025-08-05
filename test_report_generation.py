@@ -176,14 +176,16 @@ class MockMotorPrecisionGUI:
         cumulative_errors = self.real_time_data['cumulative_errors']
         
         # 绘制角度变化误差曲线（跳过第一个点）
-        if len(errors) > 0 and len(angles) > 1:
-            angle_error_x = angles[1:]
-            ax.plot(angle_error_x, errors, 'b-', linewidth=2, label='角度变化误差', alpha=0.8)
+        if len(errors) > 0 and len(angles) > len(errors):
+            angle_error_x = angles[1:len(errors)+1]  # 确保x和y数组长度一致
+            if len(angle_error_x) == len(errors):
+                ax.plot(angle_error_x, errors, 'b-', linewidth=2, label='角度变化误差', alpha=0.8)
         
         # 绘制累积误差曲线
-        if len(cumulative_errors) > 0:
+        if len(cumulative_errors) > 0 and len(angles) >= len(cumulative_errors):
             cumulative_error_x = angles[:len(cumulative_errors)]
-            ax.plot(cumulative_error_x, cumulative_errors, 'r-', linewidth=2, label='累积误差', alpha=0.8)
+            if len(cumulative_error_x) == len(cumulative_errors):
+                ax.plot(cumulative_error_x, cumulative_errors, 'r-', linewidth=2, label='累积误差', alpha=0.8)
         
         ax.set_xlabel('实际角度 (°)')
         ax.set_ylabel('角度误差 (°)')
@@ -263,7 +265,7 @@ class MockMotorPrecisionGUI:
             return
         
         # 统计计算
-        error_count_over_threshold = sum(1 for e in errors if abs(e) > 0.01)
+        error_count_over_threshold = sum(1 for e in errors if abs(e) > 0.1)
         avg_error = np.mean(errors)
         std_error = np.std(errors)
         max_error = max(errors)
@@ -285,7 +287,7 @@ class MockMotorPrecisionGUI:
         stats_data = [
             ['测试点总数', f"{len(angles)}"],
             ['测试角度范围', f"{angle_range:.1f}°"],
-            ['误差>0.01°次数', f"{error_count_over_threshold}/{len(errors)}"],
+            ['误差>0.1°次数', f"{error_count_over_threshold}/{len(errors)}"],
             ['平均角度误差', f"{avg_error:.4f}°"],
             ['误差标准差', f"{std_error:.4f}°"],
             ['最大正误差', f"{max_error:.4f}°"],
@@ -322,7 +324,7 @@ class MockMotorPrecisionGUI:
                     table[(i, j)].set_facecolor('white')
                     
                 # 高亮重要数据
-                if i == 3 and j == 1:  # 误差>0.01次数
+                if i == 3 and j == 1:  # 误差>0.1次数
                     if error_count_over_threshold > len(errors) * 0.1:  # 超过10%
                         table[(i, j)].set_facecolor('#ffcdd2')
         
