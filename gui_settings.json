@@ -1,10 +1,15 @@
 {
     "esp32_ip": "192.168.4.1",
     "encoder_port": "COM43",
-    "reduction_ratio": "19.2158",
+    "reduction_ratio": "19.247",
     "internal_motor_param": "8",
     "user_description": "\u6d4b\u8bd5",
-    "start_pos": "23",
+    "position_tolerance": "0.1",
+    "start_pos": "-3.5",
     "target_angle_range": "359",
-    "step_interval": "0.5"
+    "step_interval": "1.2",
+    "target_velocity": "0.15",
+    "sample_count": "300",
+    "sample_interval": "0.1",
+    "test_mode": "position"
 }

@@ -18,6 +18,40 @@ logger = logging.getLogger(__name__)
 rcParams['font.sans-serif'] = ['SimHei', 'DejaVu Sans']
 rcParams['axes.unicode_minus'] = False
 
+class SimpleMotorController:
+    """简化版电机控制器，仅保留速度设置和状态获取"""
+    
+    def __init__(self, ip="192.168.4.1", timeout=5):
+        self.base_url = f"http://{ip}"
+        self.timeout = timeout
+        self.session = requests.Session()
+    
+    def set_velocity(self, velocity: float) -> bool:
+        """设置电机速度"""
+        try:
+            url = f"{self.base_url}/set_velocity"
+            response = self.session.get(url, params={"value": velocity}, timeout=self.timeout)
+            response.raise_for_status()
+            return True
+        except requests.RequestException:
+            return False
+    
+    def get_motor_position(self) -> float:
+        """获取电机位置（速度模式专用）- 先触发更新再获取数据"""
+        try:
+            # 1. 先调用debug接口触发数据更新
+            update_url = f"{self.base_url}/debug/query_pos_speed"
+            self.session.get(update_url, timeout=self.timeout)
+            
+            # 2. 再调用status接口获取更新后的数据
+            status_url = f"{self.base_url}/api/motor_status"
+            response = self.session.get(status_url, timeout=self.timeout)
+            response.raise_for_status()
+            data = response.json()
+            return data.get("position", 0.0)
+        except:
+            return None
+
 class MotorController:
     """电机控制器 - 通过WiFi HTTP接口控制ESP32"""
     
@@ -68,6 +102,22 @@ class MotorController:
         except requests.RequestException as e:
             logger.error(f"ESP32连接失败: {str(e)}")
             return False, f"ESP32连接失败: {str(e)}"
+    
+    def get_motor_position(self) -> float:
+        """获取电机当前位置"""
+        try:
+            # 1. 先调用debug接口触发数据更新
+            update_url = f"{self.base_url}/debug/query_pos_speed"
+            self.session.get(update_url, timeout=self.timeout)
+            
+            # 2. 再调用status接口获取更新后的数据
+            status_url = f"{self.base_url}/api/motor_status"
+            response = self.session.get(status_url, timeout=self.timeout)
+            response.raise_for_status()
+            data = response.json()
+            return data.get("position", 0.0)
+        except:
+            return None
 
 class EncoderStabilityDetector:
     """编码器稳定性检测器"""
@@ -123,14 +173,341 @@ class EncoderStabilityDetector:
         logger.warning(f"等待{self.max_wait_time}秒后编码器仍未稳定")
         return False, None
 
+class PositionStabilityDetector:
+    """位置稳定性检测器，基于电机位置误差和编码器角度稳定性双重检测"""
+    
+    def __init__(self, position_tolerance=0.1, max_wait_time=30, check_interval=0.1, encoder_stability_samples=5, position_stability_samples=5):
+        self.position_tolerance = position_tolerance  # 位置误差允许范围
+        self.max_wait_time = max_wait_time  # 最大等待时间(秒)
+        self.check_interval = check_interval  # 检查间隔(秒)
+        self.encoder_stability_samples = encoder_stability_samples  # 编码器稳定性检测样本数
+        self.position_stability_samples = position_stability_samples  # 位置稳定性检测样本数
+        
+    def wait_for_position_stable(self, motor_controller, target_position, encoder_reader, stop_callback=None):
+        """
+        等待电机到达目标位置并稳定，同时确保编码器角度稳定
+        
+        位置稳定要求：连续多次读数完全相同（0.01都不允许变化）
+        角度稳定要求：允许0.001度范围内的小幅跳动
+        
+        返回: (是否稳定, 最终位置, 稳定角度)
+        """
+        logger.info(f"等待电机到达目标位置: {target_position} (误差范围: ±{self.position_tolerance})")
+        start_time = time.time()
+        
+        # 稳定性检测缓存
+        position_stable_readings = []  # 位置稳定性检测缓存
+        encoder_stable_readings = []   # 编码器稳定性检测缓存
+        position_reached = False       # 位置是否到达标志
+        
+        while time.time() - start_time < self.max_wait_time:
+            # 检查是否需要停止
+            if stop_callback and stop_callback():
+                logger.info("位置稳定性检测被中断")
+                return False, None, None
+            
+            try:
+                # 1. 获取当前电机位置
+                current_position = motor_controller.get_motor_position()
+                if current_position is None:
+                    logger.warning("获取电机位置失败，继续等待...")
+                    time.sleep(self.check_interval)
+                    continue
+                
+                # 2. 计算位置误差
+                position_error = abs(current_position - target_position)
+                
+                # 3. 检查位置是否在允许误差范围内
+                if position_error <= self.position_tolerance:
+                    if not position_reached:
+                        logger.info(f"电机已到达目标位置: 当前位置={current_position:.3f}, 目标位置={target_position}, 误差={position_error:.3f}")
+                        position_reached = True
+                    
+                    # 4. 位置到达后，开始检测位置和编码器的稳定性
+                    try:
+                        # 读取编码器数据
+                        position, angle, counting_error = encoder_reader.read_position()
+                        if counting_error:
+                            logger.warning("编码器计数错误，重新检测稳定性...")
+                            position_stable_readings.clear()
+                            encoder_stable_readings.clear()
+                            time.sleep(self.check_interval)
+                            continue
+                        
+                        # === 位置稳定性检测：要求完全相同 ===
+                        position_stable_readings.append(current_position)
+                        if len(position_stable_readings) > self.position_stability_samples:
+                            position_stable_readings.pop(0)
+                        
+                        # 检查位置是否稳定（所有读数必须完全相同）
+                        position_is_stable = False
+                        if len(position_stable_readings) == self.position_stability_samples:
+                            if all(abs(pos - position_stable_readings[0]) < 1e-10 for pos in position_stable_readings):
+                                position_is_stable = True
+                            else:
+                                # 位置不稳定，清空重新开始
+                                position_stable_readings.clear()
+                        
+                        # === 编码器角度稳定性检测：允许0.001度跳动 ===
+                        encoder_stable_readings.append(angle)
+                        if len(encoder_stable_readings) > self.encoder_stability_samples:
+                            encoder_stable_readings.pop(0)
+                        
+                        # 检查编码器是否稳定（允许0.001度范围内的跳动）
+                        encoder_is_stable = False
+                        if len(encoder_stable_readings) == self.encoder_stability_samples:
+                            angles_array = encoder_stable_readings
+                            angle_range = max(angles_array) - min(angles_array)
+                            if angle_range <= 0.001:  # 允许0.001度范围内的跳动
+                                encoder_is_stable = True
+                            else:
+                                # 编码器不稳定，清空重新开始
+                                encoder_stable_readings.clear()
+                        
+                        # === 双重稳定性检查 ===
+                        if position_is_stable and encoder_is_stable:
+                            stable_position = position_stable_readings[0]  # 使用稳定的位置值
+                            stable_angle = sum(encoder_stable_readings) / len(encoder_stable_readings)  # 使用平均角度
+                            logger.info(f"电机位置和编码器角度均已稳定:")
+                            logger.info(f"  稳定位置: {stable_position:.3f} (连续{self.position_stability_samples}次完全相同)")
+                            logger.info(f"  稳定角度: {stable_angle:.3f}° (连续{self.encoder_stability_samples}次跳动≤0.001°)")
+                            return True, stable_position, stable_angle
+                        
+                        # 显示当前稳定性状态
+                        if len(position_stable_readings) > 1 or len(encoder_stable_readings) > 1:
+                            pos_status = f"位置稳定性: {len(position_stable_readings)}/{self.position_stability_samples}"
+                            enc_status = f"角度稳定性: {len(encoder_stable_readings)}/{self.encoder_stability_samples}"
+                            if len(encoder_stable_readings) > 1:
+                                angle_range = max(encoder_stable_readings) - min(encoder_stable_readings)
+                                enc_status += f" (跳动: {angle_range:.4f}°)"
+                            logger.debug(f"稳定性检测中... {pos_status}, {enc_status}")
+                        
+                    except Exception as e:
+                        logger.error(f"读取编码器数据失败: {str(e)}")
+                        position_stable_readings.clear()
+                        encoder_stable_readings.clear()
+                        time.sleep(self.check_interval)
+                        continue
+                        
+                else:
+                    # 位置未到达，重置状态
+                    position_reached = False
+                    position_stable_readings.clear()
+                    encoder_stable_readings.clear()
+                    logger.debug(f"电机正在移动: 当前位置={current_position:.3f}, 目标位置={target_position}, 误差={position_error:.3f}")
+                
+                time.sleep(self.check_interval)
+                
+            except Exception as e:
+                logger.error(f"检测过程中发生错误: {str(e)}")
+                time.sleep(self.check_interval)
+        
+        logger.warning(f"等待{self.max_wait_time}秒后电机位置或编码器角度仍未稳定")
+        return False, None, None
+
+class VelocityPrecisionTester:
+    """速度模式精度测试器"""
+    
+    def __init__(self, encoder_port='COM43', esp32_ip="192.168.4.1", velocity=0.1, total_samples=300, sample_interval=0.1, gui_callback=None):
+        # 初始化组件
+        self.simple_motor_controller = SimpleMotorController(esp32_ip)
+        self.encoder_reader = TamagawaEncoderReader(encoder_port)
+        
+        # 速度模式参数
+        self.velocity = velocity  # 外部转速(转/秒)
+        self.total_samples = total_samples  # 采样点数
+        self.sample_interval = sample_interval  # 采样间隔(秒)
+        
+        # GUI回调函数
+        self.gui_callback = gui_callback
+        
+        # 数据存储
+        self.test_results = []
+        self.actual_angles = []
+        self.angle_errors = []
+        
+        # 控制标志
+        self.stop_requested = False
+        
+        # 用户说明文本（用于文件命名）
+        self.user_description = "速度模式测试"
+    
+    def stop_test(self):
+        """停止测试"""
+        logger.info("收到停止测试请求")
+        self.stop_requested = True
+    
+    def calculate_angle_change(self, angle1, angle2):
+        """处理360度跳变的角度变化计算"""
+        diff = angle2 - angle1
+        if diff > 180:
+            diff -= 360  # 358° -> 1° 实际变化3°
+        elif diff < -180:
+            diff += 360  # 1° -> 358° 实际变化-3°
+        return diff
+    
+    def calculate_velocity_mode_error(self):
+        """计算速度模式误差"""
+        if len(self.actual_angles) < 2:
+            return
+        
+        # 获取最后两个角度
+        current_angle = self.actual_angles[-1]
+        previous_angle = self.actual_angles[-2]
+        
+        # 计算实际角度变化（处理360度跳变）
+        actual_change = self.calculate_angle_change(previous_angle, current_angle)
+        
+        # 理论角度变化 = 速度 * 采样间隔 * 360（转换为度）
+        theoretical_change = self.velocity * self.sample_interval * 360
+        
+        # 角度变化误差
+        error = actual_change - theoretical_change
+        self.angle_errors.append(error)
+    
+    def run_test(self):
+        """速度模式测试主循环"""
+        logger.info("=== 开始速度模式精度测试 ===")
+        logger.info(f"外部转速: {self.velocity}转/秒")
+        logger.info(f"采样点数: {self.total_samples}")
+        logger.info(f"采样间隔: {self.sample_interval}秒")
+        logger.info(f"预计测试时长: {self.total_samples * self.sample_interval + 2}秒（包含等待时间）")
+        
+        # 连接编码器
+        if not self.encoder_reader.connect():
+            logger.error("连接编码器失败")
+            return False
+        
+        try:
+            # 1. 设置连续速度
+            if not self.simple_motor_controller.set_velocity(self.velocity):
+                logger.error("设置电机速度失败")
+                return False
+            
+            logger.info("电机速度已设置，等待1秒后开始采集数据...")
+            
+            # 点击开始测试后1s才开始采点
+            time.sleep(1.0)
+            
+            # 检查是否在等待期间被停止
+            if self.stop_requested:
+                logger.info("测试在等待期间被用户停止")
+                return False
+            
+            logger.info("开始采集数据...")
+            
+            # 2. 按采样点数进行数据采集
+            for sample_index in range(self.total_samples):
+                if self.stop_requested:
+                    logger.info("测试被用户停止")
+                    break
+                
+                # 同时采集数据
+                internal_position = self.simple_motor_controller.get_motor_position()
+                external_angle = self.encoder_reader.read_angle()
+                
+                if internal_position is None or external_angle is None:
+                    logger.warning(f"第{sample_index + 1}个采样点数据采集失败，跳过")
+                    continue
+                
+                # 构造数据点（与位置模式格式一致）
+                result = {
+                    'position': internal_position,
+                    'actual_angle': external_angle
+                }
+                
+                # 重用现有数据处理流程
+                self.test_results.append(result)
+                self.actual_angles.append(external_angle)
+                
+                # 计算误差（从第二个点开始）
+                if len(self.actual_angles) > 1:
+                    self.calculate_velocity_mode_error()
+                
+                # GUI更新（重用现有回调）
+                if self.gui_callback:
+                    error = self.angle_errors[-1] if self.angle_errors else None
+                    self.gui_callback(internal_position, external_angle, error, sample_index + 1)
+                
+                # 更新进度显示
+                progress_percent = (sample_index + 1) / self.total_samples * 100
+                logger.info(f"采样进度: {sample_index + 1}/{self.total_samples} ({progress_percent:.1f}%)")
+                
+                time.sleep(self.sample_interval)
+            
+            # 采点个数足够了等待1s再设置速度0
+            if not self.stop_requested:
+                logger.info("采样完成，等待1秒后停止电机...")
+                time.sleep(1.0)
+            
+            # 停止电机
+            self.simple_motor_controller.set_velocity(0.0)
+            logger.info("电机已停止")
+            
+            # 重用现有保存和统计功能
+            if self.test_results:
+                self.save_results()
+                self.print_summary()
+                logger.info("=== 速度模式测试完成 ===")
+                return True
+            else:
+                logger.error("无有效数据")
+                return False
+                
+        except Exception as e:
+            logger.error(f"测试过程中发生错误: {str(e)}")
+            return False
+        finally:
+            # 停止电机
+            self.simple_motor_controller.set_velocity(0.0)
+            # 关闭编码器连接
+            if self.encoder_reader.ser and self.encoder_reader.ser.is_open:
+                self.encoder_reader.ser.close()
+    
+    def save_results(self):
+        """保存测试结果到CSV文件"""
+        if not self.test_results:
+            logger.warning("没有测试结果需要保存")
+            return
+        
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        user_desc = getattr(self, 'user_description', '速度模式测试')
+        filename = f"{user_desc}_{timestamp}.csv"
+        
+        with open(filename, 'w', newline='', encoding='utf-8') as csvfile:
+            fieldnames = ['position', 'actual_angle']
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            
+            writer.writeheader()
+            writer.writerows(self.test_results)
+        
+        logger.info(f"测试结果已保存到: {filename}")
+    
+    def print_summary(self):
+        """打印测试结果摘要"""
+        if not self.test_results:
+            return
+        
+        logger.info("\n=== 速度模式测试结果摘要 ===")
+        logger.info(f"有效采样点数: {len(self.test_results)}")
+        
+        if self.angle_errors:
+            errors_array = np.array(self.angle_errors)
+            logger.info(f"角度变化误差统计:")
+            logger.info(f"  平均误差: {np.mean(errors_array):.3f}°")
+            logger.info(f"  标准偏差: {np.std(errors_array):.3f}°")
+            logger.info(f"  最大误差: {np.max(errors_array):.3f}°")
+            logger.info(f"  最小误差: {np.min(errors_array):.3f}°")
+
 class MotorPrecisionTester:
     """电机精度测试器"""
     
-    def __init__(self, encoder_port='COM43', esp32_ip="192.168.4.1", reduction_ratio=19.24, internal_motor_param=8, enable_plot=False, enable_disable_per_position=False, angle_jump_threshold=180.0, step_interval=0.8):
+    def __init__(self, encoder_port='COM43', esp32_ip="192.168.4.1", reduction_ratio=19.2434, internal_motor_param=8, enable_plot=False, enable_disable_per_position=False, angle_jump_threshold=180.0, step_interval=0.8, position_tolerance=0.1):
         # 初始化组件
         self.motor_controller = MotorController(esp32_ip)
         self.encoder_reader = TamagawaEncoderReader(encoder_port)
         self.stability_detector = EncoderStabilityDetector()
+        self.position_detector = PositionStabilityDetector(position_tolerance)
         
         # 测试配置
         self.step_interval = step_interval  # 步长间隔（电机步数）
@@ -148,6 +525,7 @@ class MotorPrecisionTester:
         # 数据存储
         self.test_results = []
         self.actual_angles = []  # 用于动态绘图的实际角度数据
+        self.actual_positions = []  # 用于计算变化量的实际位置数据
         self.angle_errors = []   # 用于动态绘图的误差数据
         self.skipped_positions = []  # 跳过的位置（因角度跳变）
         
@@ -246,14 +624,19 @@ class MotorPrecisionTester:
                 self.motor_controller.disable_motor()
             return None
         
-        # 3. 等待位置稳定
-        logger.info(f"等待{self.position_stable_time}秒位置稳定...")
-        for i in range(int(self.position_stable_time * 10)):  # 0.1秒间隔检查
-            if self.stop_requested:
-                if self.enable_disable_per_position:
-                    self.motor_controller.disable_motor()
-                return None
-            time.sleep(0.1)
+        # 3. 等待位置稳定 - 使用智能位置监控和编码器稳定性双重检测
+        is_stable, final_position, stable_angle = self.position_detector.wait_for_position_stable(
+            self.motor_controller, 
+            position,
+            self.encoder_reader,
+            stop_callback=lambda: self.stop_requested
+        )
+        
+        if not is_stable:
+            logger.error(f"位置 {position}: 电机位置或编码器角度未能稳定")
+            if self.enable_disable_per_position:
+                self.motor_controller.disable_motor()
+            return None
         
         # 如果启用每个位置的使能/失能模式，现在失能电机
         if self.enable_disable_per_position:
@@ -262,13 +645,10 @@ class MotorPrecisionTester:
                 logger.error(f"失能电机失败: {msg}")
             time.sleep(0.5)  # 等待失能完成
         
-        # 5. 等待编码器稳定并记录
-        is_stable, stable_angle = self.stability_detector.wait_for_stability(
-            self.encoder_reader, 
-            stop_callback=lambda: self.stop_requested
-        )
+        # 4. 使用双重稳定检测已获得的稳定角度进行后续处理
+        # stable_angle已通过position_detector获得，无需再次检测编码器稳定性
         
-        if is_stable:
+        if stable_angle is not None:
             # 检查角度跳变（除了第一个点）
             if len(self.actual_angles) > 0:
                 actual_change = stable_angle - self.actual_angles[-1]
@@ -287,32 +667,44 @@ class MotorPrecisionTester:
             angle_error = 0
             if len(self.actual_angles) > 0:  # 不是第一个点
                 # 实际角度变化
-                actual_change = stable_angle - self.actual_angles[-1]
-                # 理论角度变化 = 理论步长
-                theoretical_change = self.theoretical_step
+                actual_angle_change = stable_angle - self.actual_angles[-1]
+                
+                # 实际位置变化
+                actual_position_change = final_position - self.actual_positions[-1]
+                
+                # 理论角度变化 = 实际位置变化 * 角度转换因子
+                angle_per_step = 360 / self.reduction_ratio / self.internal_motor_param
+                theoretical_change = actual_position_change * angle_per_step
+                
                 # 角度变化误差 = 实际角度变化 - 理论角度变化
-                angle_error = actual_change - theoretical_change
+                angle_error = actual_angle_change - theoretical_change
                 self.angle_errors.append(angle_error)
+                
+                logger.debug(f"变化计算: 位置变化={actual_position_change:.3f}, 角度变化={actual_angle_change:.3f}°, 理论变化={theoretical_change:.3f}°, 误差={angle_error:.3f}°")
             
             # 添加到动态绘图数据
             self.actual_angles.append(stable_angle)
+            self.actual_positions.append(final_position)
             
             # 更新动态绘图
             self.update_plot()
             
             result = {
-                'position': position,
+                'position': final_position,  # 使用实际到达的位置
                 'actual_angle': stable_angle
             }
             
             if len(self.actual_angles) > 1:
-                actual_change = stable_angle - self.actual_angles[-2]  # 使用-2因为已经添加了新角度
-                logger.info(f"位置 {position}: 实际角度={stable_angle:.3f}°, 实际变化={actual_change:.3f}°, 理论变化={self.theoretical_step:.3f}°, 变化误差={angle_error:.3f}°")
+                actual_angle_change = stable_angle - self.actual_angles[-2]  # 使用-2因为已经添加了新角度
+                actual_position_change = final_position - self.actual_positions[-2]
+                angle_per_step = 360 / self.reduction_ratio / self.internal_motor_param
+                theoretical_change = actual_position_change * angle_per_step
+                logger.info(f"目标位置 {position} -> 实际位置 {final_position:.3f}: 实际角度={stable_angle:.3f}°, 位置变化={actual_position_change:.3f}, 角度变化={actual_angle_change:.3f}°, 理论变化={theoretical_change:.3f}°, 变化误差={angle_error:.3f}°")
             else:
-                logger.info(f"位置 {position}: 实际角度={stable_angle:.3f}° (起始点)")
+                logger.info(f"目标位置 {position} -> 实际位置 {final_position:.3f}: 实际角度={stable_angle:.3f}° (起始点)")
             return result
         else:
-            logger.error(f"位置 {position}: 编码器角度未稳定")
+            logger.error(f"位置 {position}: 电机位置或编码器角度未能稳定")
             return None
     
     def run_test(self):
@@ -455,15 +847,15 @@ def main():
     esp32_ip = input("请输入ESP32 IP地址 (默认: 192.168.4.1): ").strip() or '192.168.4.1'
     
     # 输入减速比
-    reduction_ratio_input = input("请输入外部减速比 (默认: 19.24): ").strip()
+    reduction_ratio_input = input("请输入外部减速比 (默认: 19.2434): ").strip()
     if reduction_ratio_input:
         try:
             reduction_ratio = float(reduction_ratio_input)
         except ValueError:
-            print("输入无效，使用默认值19.24")
-            reduction_ratio = 19.24
+            print("输入无效，使用默认值19.2434")
+            reduction_ratio = 19.2434
     else:
-        reduction_ratio = 19.24
+        reduction_ratio = 19.2434
     
     # 输入内部电机参数
     internal_motor_param_input = input("请输入内部电机参数 (默认: 8): ").strip()
@@ -509,6 +901,17 @@ def main():
     else:
         angle_jump_threshold = 180.0
     
+    # 设置位置误差阈值
+    position_tolerance_input = input("请输入位置误差阈值 (电机步数, 默认: 0.1): ").strip()
+    if position_tolerance_input:
+        try:
+            position_tolerance = float(position_tolerance_input)
+        except ValueError:
+            print("输入无效，使用默认值0.1")
+            position_tolerance = 0.1
+    else:
+        position_tolerance = 0.1
+    
     print(f"使用减速比: {reduction_ratio}")
     print(f"内部电机参数: {internal_motor_param}")
     print(f"步长间隔: {step_interval}")
@@ -517,9 +920,10 @@ def main():
     print(f"动态绘图: {'启用' if enable_plot else '禁用'}")
     print(f"电机控制模式: {'每个位置单独使能/失能' if enable_disable_per_position else '一次性使能/失能'}")
     print(f"角度跳变检测阈值: {angle_jump_threshold}°")
+    print(f"位置误差阈值: {position_tolerance}步")
     
     # 创建测试器
-    tester = MotorPrecisionTester(encoder_port, esp32_ip, reduction_ratio, internal_motor_param, enable_plot, enable_disable_per_position, angle_jump_threshold, step_interval)
+    tester = MotorPrecisionTester(encoder_port, esp32_ip, reduction_ratio, internal_motor_param, enable_plot, enable_disable_per_position, angle_jump_threshold, step_interval, position_tolerance)
     
     # 开始测试
     input("按回车键开始测试...")

@@ -11,7 +11,7 @@ import logging
 import time
 import os
 import re
-from motor_precision_test import MotorPrecisionTester, MotorController, TamagawaEncoderReader
+from motor_precision_test import MotorPrecisionTester, MotorController, TamagawaEncoderReader, VelocityPrecisionTester
 import json
 
 class MotorPrecisionGUI:
@@ -115,13 +115,38 @@ class MotorPrecisionGUI:
         self.disconnect_button = ttk.Button(button_frame, text="断开", command=self.disconnect_devices, state=tk.DISABLED)
         self.disconnect_button.grid(row=0, column=1, pady=2)
         
-        # 测试参数
-        param_frame = ttk.LabelFrame(control_frame, text="测试参数", padding="5")
-        param_frame.grid(row=1, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
+        # 测试模式选择
+        mode_frame = ttk.LabelFrame(control_frame, text="测试模式", padding="5")
+        mode_frame.grid(row=1, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
+        
+        self.test_mode = tk.StringVar(value="position")
+        ttk.Radiobutton(mode_frame, text="位置模式", variable=self.test_mode, value="position", command=self.on_mode_change).grid(row=0, column=0, sticky=tk.W, padx=(0, 10))
+        ttk.Radiobutton(mode_frame, text="速度模式", variable=self.test_mode, value="velocity", command=self.on_mode_change).grid(row=0, column=1, sticky=tk.W)
+        
+        # 位置模式参数
+        self.position_params_frame = ttk.LabelFrame(control_frame, text="位置模式参数", padding="5")
+        self.position_params_frame.grid(row=2, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
+        
+        # 速度模式参数
+        self.velocity_params_frame = ttk.LabelFrame(control_frame, text="速度模式参数", padding="5")
+        self.velocity_params_frame.grid(row=2, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
+        
+        # 创建位置模式参数控件
+        self.create_position_params()
+        
+        # 创建速度模式参数控件
+        self.create_velocity_params()
+        
+        # 初始显示位置模式
+        self.on_mode_change()
+        
+        # 通用测试参数（位置和速度模式都需要）
+        param_frame = ttk.LabelFrame(control_frame, text="通用参数", padding="5")
+        param_frame.grid(row=3, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
         
         # 外部减速比
         ttk.Label(param_frame, text="外部减速比:").grid(row=0, column=0, sticky=tk.W, pady=2)
-        self.reduction_ratio = tk.StringVar(value="19.24")
+        self.reduction_ratio = tk.StringVar(value="19.2434")
         ttk.Entry(param_frame, textvariable=self.reduction_ratio, width=15).grid(row=0, column=1, padx=(5, 0), pady=2)
         
         # 内部电机参数
@@ -134,24 +159,14 @@ class MotorPrecisionGUI:
         self.user_description = tk.StringVar(value="测试")
         ttk.Entry(param_frame, textvariable=self.user_description, width=15).grid(row=2, column=1, padx=(5, 0), pady=2)
         
-        # 起始位置
-        ttk.Label(param_frame, text="起始位置:").grid(row=3, column=0, sticky=tk.W, pady=2)
-        self.start_pos = tk.StringVar(value="32")
-        ttk.Entry(param_frame, textvariable=self.start_pos, width=15).grid(row=3, column=1, padx=(5, 0), pady=2)
-        
-        # 目标角度范围
-        ttk.Label(param_frame, text="目标角度范围:").grid(row=4, column=0, sticky=tk.W, pady=2)
-        self.target_angle_range = tk.StringVar(value="360")
-        ttk.Entry(param_frame, textvariable=self.target_angle_range, width=15).grid(row=4, column=1, padx=(5, 0), pady=2)
-        
-        # 步长间隔
-        ttk.Label(param_frame, text="步长间隔:").grid(row=5, column=0, sticky=tk.W, pady=2)
-        self.step_interval = tk.StringVar(value="0.8")
-        ttk.Entry(param_frame, textvariable=self.step_interval, width=15).grid(row=5, column=1, padx=(5, 0), pady=2)
+        # 位置误差阈值
+        ttk.Label(param_frame, text="位置误差阈值:").grid(row=3, column=0, sticky=tk.W, pady=2)
+        self.position_tolerance = tk.StringVar(value="0.1")
+        ttk.Entry(param_frame, textvariable=self.position_tolerance, width=15).grid(row=3, column=1, padx=(5, 0), pady=2)
         
         # 控制按钮
         button_frame = ttk.Frame(control_frame)
-        button_frame.grid(row=2, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
+        button_frame.grid(row=4, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
         
         self.start_button = ttk.Button(button_frame, text="开始测试", command=self.start_test, state=tk.DISABLED)
         self.start_button.grid(row=0, column=0, padx=(0, 5), pady=2)
@@ -170,7 +185,7 @@ class MotorPrecisionGUI:
         
         # 电机控制按钮
         motor_frame = ttk.LabelFrame(control_frame, text="电机控制", padding="5")
-        motor_frame.grid(row=3, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
+        motor_frame.grid(row=5, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
         
         # 第一行：使能/失能按钮
         self.enable_button = ttk.Button(motor_frame, text="使能电机", command=self.enable_motor, state=tk.DISABLED)
@@ -191,6 +206,73 @@ class MotorPrecisionGUI:
         
         self.clear_errors_button = ttk.Button(motor_frame, text="清除错误", command=self.clear_motor_errors, state=tk.DISABLED)
         self.clear_errors_button.grid(row=2, column=1, pady=2)
+        
+    def create_position_params(self):
+        """创建位置模式参数控件"""
+        # 起始位置
+        ttk.Label(self.position_params_frame, text="起始位置:").grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.start_pos = tk.StringVar(value="32")
+        ttk.Entry(self.position_params_frame, textvariable=self.start_pos, width=15).grid(row=0, column=1, padx=(5, 0), pady=2)
+        
+        # 目标角度范围
+        ttk.Label(self.position_params_frame, text="目标角度范围:").grid(row=1, column=0, sticky=tk.W, pady=2)
+        self.target_angle_range = tk.StringVar(value="360")
+        ttk.Entry(self.position_params_frame, textvariable=self.target_angle_range, width=15).grid(row=1, column=1, padx=(5, 0), pady=2)
+        
+        # 步长间隔
+        ttk.Label(self.position_params_frame, text="步长间隔:").grid(row=2, column=0, sticky=tk.W, pady=2)
+        self.step_interval = tk.StringVar(value="0.8")
+        ttk.Entry(self.position_params_frame, textvariable=self.step_interval, width=15).grid(row=2, column=1, padx=(5, 0), pady=2)
+        
+    def create_velocity_params(self):
+        """创建速度模式参数控件"""
+        # 外部转速
+        ttk.Label(self.velocity_params_frame, text="外部转速(转/s):").grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.target_velocity = tk.StringVar(value="0.1")
+        ttk.Entry(self.velocity_params_frame, textvariable=self.target_velocity, width=15).grid(row=0, column=1, padx=(5, 0), pady=2)
+        
+        # 采样点数
+        ttk.Label(self.velocity_params_frame, text="采样点数:").grid(row=1, column=0, sticky=tk.W, pady=2)
+        self.sample_count = tk.StringVar(value="300")
+        sample_entry = ttk.Entry(self.velocity_params_frame, textvariable=self.sample_count, width=15)
+        sample_entry.grid(row=1, column=1, padx=(5, 0), pady=2)
+        
+        # 采样间隔
+        ttk.Label(self.velocity_params_frame, text="采样间隔(秒):").grid(row=2, column=0, sticky=tk.W, pady=2)
+        self.sample_interval = tk.StringVar(value="0.1")
+        interval_entry = ttk.Entry(self.velocity_params_frame, textvariable=self.sample_interval, width=15)
+        interval_entry.grid(row=2, column=1, padx=(5, 0), pady=2)
+        
+        # 预计测试时长显示（只读）
+        ttk.Label(self.velocity_params_frame, text="预计时长:").grid(row=3, column=0, sticky=tk.W, pady=2)
+        self.estimated_duration = tk.StringVar(value="30.0秒")
+        ttk.Label(self.velocity_params_frame, textvariable=self.estimated_duration, foreground="blue").grid(row=3, column=1, padx=(5, 0), pady=2)
+        
+        # 绑定参数变化事件
+        self.sample_count.trace('w', lambda *args: self.update_estimated_duration())
+        self.sample_interval.trace('w', lambda *args: self.update_estimated_duration())
+        
+    def on_mode_change(self):
+        """测试模式切换时的处理"""
+        if self.test_mode.get() == "position":
+            # 显示位置模式参数，隐藏速度模式参数
+            self.position_params_frame.grid()
+            self.velocity_params_frame.grid_remove()
+        else:
+            # 显示速度模式参数，隐藏位置模式参数
+            self.velocity_params_frame.grid()
+            self.position_params_frame.grid_remove()
+            self.update_estimated_duration()
+    
+    def update_estimated_duration(self):
+        """更新预计测试时长显示"""
+        try:
+            points = int(self.sample_count.get())
+            interval = float(self.sample_interval.get())
+            duration = points * interval + 2  # 加上等待时间（开始前1s + 结束后1s）
+            self.estimated_duration.set(f"{duration:.1f}秒")
+        except:
+            self.estimated_duration.set("--")
         
     def create_display_panel(self, parent):
         """创建右侧显示面板"""
@@ -319,12 +401,20 @@ class MotorPrecisionGUI:
                 settings = json.load(f)
                 self.esp32_ip.set(settings.get('esp32_ip', '192.168.4.1'))
                 self.encoder_port.set(settings.get('encoder_port', 'COM43'))
-                self.reduction_ratio.set(settings.get('reduction_ratio', '19.24'))
+                self.reduction_ratio.set(settings.get('reduction_ratio', '19.2434'))
                 self.internal_motor_param.set(settings.get('internal_motor_param', '8'))
                 self.user_description.set(settings.get('user_description', '测试'))
+                self.position_tolerance.set(settings.get('position_tolerance', '0.1'))
+                # 位置模式参数
                 self.start_pos.set(settings.get('start_pos', '32'))
                 self.target_angle_range.set(settings.get('target_angle_range', '360'))
                 self.step_interval.set(settings.get('step_interval', '0.8'))
+                # 速度模式参数
+                self.target_velocity.set(settings.get('target_velocity', '0.1'))
+                self.sample_count.set(settings.get('sample_count', '300'))
+                self.sample_interval.set(settings.get('sample_interval', '0.1'))
+                # 测试模式
+                self.test_mode.set(settings.get('test_mode', 'position'))
         except FileNotFoundError:
             pass  # 使用默认值
             
@@ -336,9 +426,17 @@ class MotorPrecisionGUI:
             'reduction_ratio': self.reduction_ratio.get(),
             'internal_motor_param': self.internal_motor_param.get(),
             'user_description': self.user_description.get(),
+            'position_tolerance': self.position_tolerance.get(),
+            # 位置模式参数
             'start_pos': self.start_pos.get(),
             'target_angle_range': self.target_angle_range.get(),
-            'step_interval': self.step_interval.get()
+            'step_interval': self.step_interval.get(),
+            # 速度模式参数
+            'target_velocity': self.target_velocity.get(),
+            'sample_count': self.sample_count.get(),
+            'sample_interval': self.sample_interval.get(),
+            # 测试模式
+            'test_mode': self.test_mode.get()
         }
         with open('gui_settings.json', 'w') as f:
             json.dump(settings, f, indent=4)
@@ -387,6 +485,18 @@ class MotorPrecisionGUI:
     def calculate_position_angle(self, position, reduction_ratio, internal_motor_param):
         """计算位置对应的角度"""
         return (position * 360 / reduction_ratio / internal_motor_param) % 360
+    
+    def calculate_angle_change(self, angle1, angle2):
+        """
+        处理360度跳变的角度变化计算
+        从motor_precision_test.py复制的方法
+        """
+        diff = angle2 - angle1
+        if diff > 180:
+            diff -= 360  # 358° -> 1° 实际变化3°
+        elif diff < -180:
+            diff += 360  # 1° -> 358° 实际变化-3°
+        return diff
             
     def start_test(self):
         """开始测试"""
@@ -394,39 +504,113 @@ class MotorPrecisionGUI:
             return
             
         try:
-            # 验证参数
+            # 验证通用参数
             reduction_ratio = float(self.reduction_ratio.get())
             internal_motor_param = float(self.internal_motor_param.get())
             user_description = self.user_description.get().strip()
-            start_pos = float(self.start_pos.get())
-            target_angle_range = float(self.target_angle_range.get())
-            step_interval = float(self.step_interval.get())
             
-            # 验证参数合理性
+            # 验证通用参数合理性
             if internal_motor_param <= 0:
                 raise ValueError("内部电机参数必须大于0")
-            if target_angle_range <= 0 or target_angle_range > 720:
-                raise ValueError("目标角度范围必须在0-720度之间")
-            if step_interval <= 0:
-                raise ValueError("步长间隔必须大于0")
             if not user_description:
                 user_description = "测试"
             
-            # 智能计算测试位置列表
-            positions = self.calculate_smart_positions(
-                start_pos, target_angle_range, step_interval, 
-                reduction_ratio, internal_motor_param
-            )
+            # 检查连接状态
+            if not self.esp32_connected or not self.encoder_connected:
+                messagebox.showerror("连接错误", "请先连接ESP32和编码器")
+                return
             
-            end_pos = positions[-1]
-            self.logger.info(f"开始测试：{user_description}")
-            self.logger.info(f"测试参数：起始{start_pos} -> 结束{end_pos}，共{len(positions)}个位置点")
+            # 根据测试模式创建不同的测试器
+            test_mode = self.test_mode.get()
             
-            # 更新测试参数显示
-            theoretical_step = (360 / reduction_ratio / internal_motor_param) * step_interval
-            self.param_reduction.set(f"{reduction_ratio}")
-            self.param_step.set(f"{theoretical_step:.5f}°")
-            self.param_range.set(f"{start_pos} ~ {end_pos:.1f} (间隔{step_interval}, 范围{target_angle_range}°)")
+            if test_mode == "position":
+                # 位置模式
+                start_pos = float(self.start_pos.get())
+                target_angle_range = float(self.target_angle_range.get())
+                step_interval = float(self.step_interval.get())
+                
+                # 验证位置模式参数
+                if target_angle_range <= 0 or target_angle_range > 720:
+                    raise ValueError("目标角度范围必须在0-720度之间")
+                if step_interval <= 0:
+                    raise ValueError("步长间隔必须大于0")
+                
+                # 智能计算测试位置列表
+                positions = self.calculate_smart_positions(
+                    start_pos, target_angle_range, step_interval, 
+                    reduction_ratio, internal_motor_param
+                )
+                
+                end_pos = positions[-1]
+                self.logger.info(f"开始位置模式测试：{user_description}")
+                self.logger.info(f"测试参数：起始{start_pos} -> 结束{end_pos}，共{len(positions)}个位置点")
+                
+                # 更新测试参数显示
+                theoretical_step = (360 / reduction_ratio / internal_motor_param) * step_interval
+                self.param_reduction.set(f"{reduction_ratio}")
+                self.param_step.set(f"{theoretical_step:.5f}°")
+                self.param_range.set(f"{start_pos} ~ {end_pos:.1f} (间隔{step_interval}, 范围{target_angle_range}°)")
+                
+                # 设置进度条
+                self.progress_bar['maximum'] = len(positions)
+                self.progress_bar['value'] = 0
+                self.progress_var.set(f"0/{len(positions)}")
+                
+                # 创建位置模式测试器
+                self.tester = CustomMotorPrecisionTester(
+                    encoder_port=self.encoder_port.get(),
+                    esp32_ip=self.esp32_ip.get(),
+                    reduction_ratio=reduction_ratio,
+                    internal_motor_param=internal_motor_param,
+                    user_description=user_description,
+                    test_positions=positions,
+                    step_interval=step_interval,
+                    gui_callback=self.update_from_test,
+                    motor_controller=self.motor_controller,
+                    encoder_reader=self.encoder_reader,
+                    position_tolerance=float(self.position_tolerance.get())
+                )
+                
+            else:
+                # 速度模式
+                velocity = float(self.target_velocity.get())
+                total_samples = int(self.sample_count.get())
+                sample_interval = float(self.sample_interval.get())
+                
+                # 验证速度模式参数
+                if velocity <= 0 or velocity > 1.0:
+                    raise ValueError("外部转速必须在0.01-1.0转/s之间")
+                if total_samples < 50 or total_samples > 1000:
+                    raise ValueError("采样点数必须在50-1000之间")
+                if sample_interval < 0.05 or sample_interval > 1.0:
+                    raise ValueError("采样间隔必须在0.05-1.0秒之间")
+                
+                estimated_duration = total_samples * sample_interval
+                self.logger.info(f"开始速度模式测试：{user_description}")
+                self.logger.info(f"测试参数：转速{velocity}转/s，采样{total_samples}点，间隔{sample_interval}s，预计{estimated_duration}秒")
+                
+                # 更新测试参数显示
+                self.param_reduction.set(f"{reduction_ratio}")
+                self.param_step.set(f"{velocity * sample_interval * 360:.5f}°")
+                self.param_range.set(f"转速{velocity} * 采样{total_samples}点 * 间隔{sample_interval}s")
+                
+                # 设置进度条
+                self.progress_bar['maximum'] = total_samples
+                self.progress_bar['value'] = 0
+                self.progress_var.set(f"0/{total_samples}")
+                
+                # 创建速度模式测试器
+                self.tester = VelocityPrecisionTester(
+                    encoder_port=self.encoder_port.get(),
+                    esp32_ip=self.esp32_ip.get(),
+                    velocity=velocity,
+                    total_samples=total_samples,
+                    sample_interval=sample_interval,
+                    gui_callback=self.update_from_test
+                )
+                # 设置已连接的实例
+                self.tester.simple_motor_controller.session = self.motor_controller.session
+                self.tester.encoder_reader = self.encoder_reader
             
             # 清空之前的数据
             self.test_results = []
@@ -439,39 +623,10 @@ class MotorPrecisionGUI:
             self.error_count_var.set("0")
             self.actual_step.set("--")
             
-            # 设置进度条
-            self.progress_bar['maximum'] = len(positions)
-            self.progress_bar['value'] = 0
-            self.progress_var.set(f"0/{len(positions)}")
-            
             # 更新按钮状态
             self.start_button.config(state=tk.DISABLED)
             self.stop_button.config(state=tk.NORMAL)
             self.is_testing = True
-            
-            # 检查连接状态
-            if not self.esp32_connected or not self.encoder_connected:
-                messagebox.showerror("连接错误", "请先连接ESP32和编码器")
-                self.is_testing = False
-                self.start_button.config(state=tk.NORMAL)
-                self.stop_button.config(state=tk.DISABLED)
-                return
-            
-            # 保持实时角度显示运行，与测试共享编码器连接
-            
-            # 创建测试器，使用已连接的实例
-            self.tester = CustomMotorPrecisionTester(
-                encoder_port=self.encoder_port.get(),
-                esp32_ip=self.esp32_ip.get(),
-                reduction_ratio=reduction_ratio,
-                internal_motor_param=internal_motor_param,
-                user_description=user_description,
-                test_positions=positions,
-                step_interval=step_interval,
-                gui_callback=self.update_from_test,
-                motor_controller=self.motor_controller,
-                encoder_reader=self.encoder_reader
-            )
             
             # 在新线程中运行测试
             self.test_thread = threading.Thread(target=self.run_test_thread)
@@ -942,11 +1097,13 @@ class MotorPrecisionGUI:
                     
                     # 计算角度变化误差和累积误差
                     if i > 0:
-                        # 计算角度变化误差，使用步长间隔参数
-                        actual_change = angle - float(self.test_results[i-1]['actual_angle'])
-                        step_interval = float(self.step_interval.get())
-                        theoretical_step = step_interval * (360 / float(self.reduction_ratio.get()) / float(self.internal_motor_param.get()))
-                        error = actual_change - theoretical_step
+                        # 计算角度变化误差，使用实际位置变化和跳变处理
+                        previous_angle = float(self.test_results[i-1]['actual_angle'])
+                        actual_angle_change = self.calculate_angle_change(previous_angle, angle)
+                        actual_position_change = position - float(self.test_results[i-1]['position'])
+                        angle_per_step = 360 / float(self.reduction_ratio.get()) / float(self.internal_motor_param.get())
+                        theoretical_change = actual_position_change * angle_per_step
+                        error = actual_angle_change - theoretical_change
                         self.real_time_data['errors'].append(error)
                         
                         # 累积误差 = 前一个累积误差 + 当前角度变化误差
@@ -1400,8 +1557,8 @@ class CustomMotorPrecisionTester(MotorPrecisionTester):
     """自定义的电机精度测试器，支持GUI回调"""
     
     def __init__(self, encoder_port, esp32_ip, reduction_ratio, internal_motor_param, user_description, 
-                 test_positions, step_interval=0.8, gui_callback=None, motor_controller=None, encoder_reader=None):
-        super().__init__(encoder_port, esp32_ip, reduction_ratio, internal_motor_param, enable_plot=False, step_interval=step_interval)
+                 test_positions, step_interval=0.8, gui_callback=None, motor_controller=None, encoder_reader=None, position_tolerance=0.1):
+        super().__init__(encoder_port, esp32_ip, reduction_ratio, internal_motor_param, enable_plot=False, step_interval=step_interval, position_tolerance=position_tolerance)
         self.test_positions = test_positions
         self.gui_callback = gui_callback
         self.user_description = user_description
@@ -1493,9 +1650,12 @@ class CustomMotorPrecisionTester(MotorPrecisionTester):
         
         if result and self.gui_callback:
             error = None
-            if len(self.actual_angles) > 1:
-                actual_change = self.actual_angles[-1] - self.actual_angles[-2]
-                error = actual_change - self.theoretical_step
+            if len(self.actual_angles) > 1 and len(self.actual_positions) > 1:
+                actual_angle_change = self.actual_angles[-1] - self.actual_angles[-2]
+                actual_position_change = self.actual_positions[-1] - self.actual_positions[-2]
+                angle_per_step = 360 / self.reduction_ratio / self.internal_motor_param
+                theoretical_change = actual_position_change * angle_per_step
+                error = actual_angle_change - theoretical_change
                 
             # 回调GUI更新
             progress = len(self.actual_angles)
