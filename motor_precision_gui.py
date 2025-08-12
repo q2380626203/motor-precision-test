@@ -12,6 +12,7 @@ import time
 import os
 import re
 from motor_precision_test import MotorPrecisionTester, MotorController, TamagawaEncoderReader, VelocityPrecisionTester
+from odrive_motor_controller import ODriveMotorController
 import json
 
 class MotorPrecisionGUI:
@@ -30,8 +31,9 @@ class MotorPrecisionGUI:
         
         # 连接管理
         self.motor_controller = None
+        self.odrive_controller = None
         self.encoder_reader = None
-        self.esp32_connected = False
+        self.motor_connected = False
         self.encoder_connected = False
         self.real_time_thread = None
         self.real_time_running = False
@@ -51,6 +53,9 @@ class MotorPrecisionGUI:
         
         # 配置日志
         self.setup_logging()
+        
+        # 初始化控制类型状态
+        self.on_control_type_change()
         
     def create_widgets(self):
         """创建界面组件"""
@@ -79,25 +84,40 @@ class MotorPrecisionGUI:
         conn_frame = ttk.LabelFrame(control_frame, text="连接设置", padding="5")
         conn_frame.grid(row=0, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
         
-        # ESP32 IP
-        ttk.Label(conn_frame, text="ESP32 IP:").grid(row=0, column=0, sticky=tk.W, pady=2)
+        # 电机控制方式选择
+        ttk.Label(conn_frame, text="电机控制方式:").grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.motor_control_type = tk.StringVar(value="网页API")
+        control_type_frame = ttk.Frame(conn_frame)
+        control_type_frame.grid(row=0, column=1, padx=(5, 0), pady=2, sticky=tk.W)
+        ttk.Radiobutton(control_type_frame, text="网页API", variable=self.motor_control_type, value="网页API", command=self.on_control_type_change).grid(row=0, column=0, padx=(0, 10))
+        ttk.Radiobutton(control_type_frame, text="ODrive", variable=self.motor_control_type, value="ODrive", command=self.on_control_type_change).grid(row=0, column=1)
+        
+        # ESP32 IP (仅网页API模式使用)
+        ttk.Label(conn_frame, text="ESP32 IP:").grid(row=1, column=0, sticky=tk.W, pady=2)
         self.esp32_ip = tk.StringVar(value="192.168.4.1")
-        ttk.Entry(conn_frame, textvariable=self.esp32_ip, width=15).grid(row=0, column=1, padx=(5, 0), pady=2)
+        self.esp32_ip_entry = ttk.Entry(conn_frame, textvariable=self.esp32_ip, width=15)
+        self.esp32_ip_entry.grid(row=1, column=1, padx=(5, 0), pady=2)
+        
+        # ODrive轴ID (仅ODrive模式使用)
+        ttk.Label(conn_frame, text="ODrive轴ID:").grid(row=2, column=0, sticky=tk.W, pady=2)
+        self.odrive_axis_id = tk.StringVar(value="0")
+        self.odrive_axis_entry = ttk.Entry(conn_frame, textvariable=self.odrive_axis_id, width=15)
+        self.odrive_axis_entry.grid(row=2, column=1, padx=(5, 0), pady=2)
         
         # 编码器串口
-        ttk.Label(conn_frame, text="编码器串口:").grid(row=1, column=0, sticky=tk.W, pady=2)
+        ttk.Label(conn_frame, text="编码器串口:").grid(row=3, column=0, sticky=tk.W, pady=2)
         self.encoder_port = tk.StringVar(value="COM43")
-        ttk.Entry(conn_frame, textvariable=self.encoder_port, width=15).grid(row=1, column=1, padx=(5, 0), pady=2)
+        ttk.Entry(conn_frame, textvariable=self.encoder_port, width=15).grid(row=3, column=1, padx=(5, 0), pady=2)
         
         # 连接状态显示
         status_frame = ttk.Frame(conn_frame)
-        status_frame.grid(row=2, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(10, 5))
+        status_frame.grid(row=4, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(10, 5))
         
-        # ESP32连接状态
-        ttk.Label(status_frame, text="ESP32状态:").grid(row=0, column=0, sticky=tk.W, padx=(0, 5))
-        self.esp32_status = tk.StringVar(value="未连接")
-        self.esp32_status_label = ttk.Label(status_frame, textvariable=self.esp32_status, foreground="red")
-        self.esp32_status_label.grid(row=0, column=1, sticky=tk.W, padx=(0, 15))
+        # 电机控制器连接状态
+        ttk.Label(status_frame, text="电机状态:").grid(row=0, column=0, sticky=tk.W, padx=(0, 5))
+        self.motor_status = tk.StringVar(value="未连接")
+        self.motor_status_label = ttk.Label(status_frame, textvariable=self.motor_status, foreground="red")
+        self.motor_status_label.grid(row=0, column=1, sticky=tk.W, padx=(0, 15))
         
         # 编码器连接状态
         ttk.Label(status_frame, text="编码器状态:").grid(row=0, column=2, sticky=tk.W, padx=(0, 5))
@@ -107,7 +127,7 @@ class MotorPrecisionGUI:
         
         # 连接控制按钮
         button_frame = ttk.Frame(conn_frame)
-        button_frame.grid(row=3, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(5, 0))
+        button_frame.grid(row=5, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(5, 0))
         
         self.connect_button = ttk.Button(button_frame, text="连接", command=self.connect_devices)
         self.connect_button.grid(row=0, column=0, padx=(0, 5), pady=2)
@@ -273,6 +293,93 @@ class MotorPrecisionGUI:
             self.estimated_duration.set(f"{duration:.1f}秒")
         except:
             self.estimated_duration.set("--")
+    
+    def on_control_type_change(self):
+        """控制类型切换时的处理"""
+        control_type = self.motor_control_type.get()
+        if control_type == "网页API":
+            # 显示ESP32 IP输入框，隐藏ODrive轴ID输入框
+            self.esp32_ip_entry.config(state=tk.NORMAL)
+            self.odrive_axis_entry.config(state=tk.DISABLED)
+        else:  # ODrive
+            # 隐藏ESP32 IP输入框，显示ODrive轴ID输入框
+            self.esp32_ip_entry.config(state=tk.DISABLED)
+            self.odrive_axis_entry.config(state=tk.NORMAL)
+    
+    def get_motor_position(self):
+        """获取电机内部位置"""
+        if not self.motor_connected:
+            return None
+        
+        try:
+            control_type = self.motor_control_type.get()
+            if control_type == "网页API":
+                # 网页API暂时没有获取位置的功能，返回None
+                return None
+            else:  # ODrive
+                status = self.odrive_controller.get_status()
+                if status and 'position' in status:
+                    return status['position']
+                return None
+        except Exception as e:
+            self.logger.error(f"获取电机位置失败: {str(e)}")
+            return None
+    
+    def calculate_angle_difference(self, angle1, angle2):
+        """
+        计算两个角度之间的差值，处理360度跳变
+        返回 angle1 - angle2 的最短角度差
+        """
+        diff = angle1 - angle2
+        # 处理跨越360度边界的情况
+        while diff > 180:
+            diff -= 360
+        while diff < -180:
+            diff += 360
+        return diff
+    
+    def update_real_time_data(self, motor_position, encoder_angle, motor_angle, angle_error):
+        """更新实时数据和绘图"""
+        try:
+            # 更新角度误差显示
+            self.angle_error.set(f"{angle_error:.3f}°")
+            
+            # 添加数据到test_results数组（沿用网页API格式）
+            # position -> 电机内部位置，actual_angle -> 编码器角度
+            test_record = {
+                'position': motor_position,
+                'actual_angle': encoder_angle
+            }
+            self.test_results.append(test_record)
+            
+            # 添加数据到实时数据数组（用于绘图）
+            self.real_time_data['positions'].append(motor_position)
+            self.real_time_data['angles'].append(encoder_angle)
+            self.real_time_data['errors'].append(angle_error)
+            
+            # 计算累积误差
+            if len(self.real_time_data['cumulative_errors']) > 0:
+                cumulative_error = self.real_time_data['cumulative_errors'][-1] + angle_error
+            else:
+                cumulative_error = angle_error
+            self.real_time_data['cumulative_errors'].append(cumulative_error)
+            
+            # 限制数据数组长度（保留最近1000个点，但test_results不限制）
+            max_points = 1000
+            if len(self.real_time_data['positions']) > max_points:
+                for key in self.real_time_data:
+                    self.real_time_data[key] = self.real_time_data[key][-max_points:]
+            
+            # 统计误差>0.1次数
+            if abs(angle_error) > 0.1:
+                self.error_count += 1
+                self.error_count_var.set(str(self.error_count))
+            
+            # 更新图形
+            self.update_plot()
+            
+        except Exception as e:
+            self.logger.error(f"更新实时数据失败: {str(e)}")
         
     def create_display_panel(self, parent):
         """创建右侧显示面板"""
@@ -312,9 +419,9 @@ class MotorPrecisionGUI:
         data_grid = ttk.Frame(data_display_frame)
         data_grid.pack(fill=tk.X)
         
-        ttk.Label(data_grid, text="当前位置:").grid(row=0, column=0, sticky=tk.W, padx=(0, 5))
-        self.current_position = tk.StringVar(value="--")
-        ttk.Label(data_grid, textvariable=self.current_position, foreground="red").grid(row=0, column=1, sticky=tk.W, padx=(0, 15))
+        ttk.Label(data_grid, text="电机内部位置:").grid(row=0, column=0, sticky=tk.W, padx=(0, 5))
+        self.motor_position = tk.StringVar(value="--")
+        ttk.Label(data_grid, textvariable=self.motor_position, foreground="blue").grid(row=0, column=1, sticky=tk.W, padx=(0, 15))
         
         ttk.Label(data_grid, text="编码器角度:").grid(row=0, column=2, sticky=tk.W, padx=(0, 5))
         self.encoder_angle = tk.StringVar(value="--")
@@ -415,6 +522,9 @@ class MotorPrecisionGUI:
                 self.sample_interval.set(settings.get('sample_interval', '0.1'))
                 # 测试模式
                 self.test_mode.set(settings.get('test_mode', 'position'))
+                # 电机控制方式
+                self.motor_control_type.set(settings.get('motor_control_type', '网页API'))
+                self.odrive_axis_id.set(settings.get('odrive_axis_id', '0'))
         except FileNotFoundError:
             pass  # 使用默认值
             
@@ -436,7 +546,10 @@ class MotorPrecisionGUI:
             'sample_count': self.sample_count.get(),
             'sample_interval': self.sample_interval.get(),
             # 测试模式
-            'test_mode': self.test_mode.get()
+            'test_mode': self.test_mode.get(),
+            # 电机控制方式
+            'motor_control_type': self.motor_control_type.get(),
+            'odrive_axis_id': self.odrive_axis_id.get()
         }
         with open('gui_settings.json', 'w') as f:
             json.dump(settings, f, indent=4)
@@ -516,8 +629,8 @@ class MotorPrecisionGUI:
                 user_description = "测试"
             
             # 检查连接状态
-            if not self.esp32_connected or not self.encoder_connected:
-                messagebox.showerror("连接错误", "请先连接ESP32和编码器")
+            if not self.motor_connected or not self.encoder_connected:
+                messagebox.showerror("连接错误", "请先连接电机控制器和编码器")
                 return
             
             # 根据测试模式创建不同的测试器
@@ -556,20 +669,36 @@ class MotorPrecisionGUI:
                 self.progress_bar['value'] = 0
                 self.progress_var.set(f"0/{len(positions)}")
                 
-                # 创建位置模式测试器
-                self.tester = CustomMotorPrecisionTester(
-                    encoder_port=self.encoder_port.get(),
-                    esp32_ip=self.esp32_ip.get(),
-                    reduction_ratio=reduction_ratio,
-                    internal_motor_param=internal_motor_param,
-                    user_description=user_description,
-                    test_positions=positions,
-                    step_interval=step_interval,
-                    gui_callback=self.update_from_test,
-                    motor_controller=self.motor_controller,
-                    encoder_reader=self.encoder_reader,
-                    position_tolerance=float(self.position_tolerance.get())
-                )
+                # 根据控制类型创建不同的测试器
+                control_type = self.motor_control_type.get()
+                if control_type == "网页API":
+                    # 创建网页API测试器
+                    self.tester = CustomMotorPrecisionTester(
+                        encoder_port=self.encoder_port.get(),
+                        esp32_ip=self.esp32_ip.get(),
+                        reduction_ratio=reduction_ratio,
+                        internal_motor_param=internal_motor_param,
+                        user_description=user_description,
+                        test_positions=positions,
+                        step_interval=step_interval,
+                        gui_callback=self.update_from_test,
+                        motor_controller=self.motor_controller,
+                        encoder_reader=self.encoder_reader,
+                        position_tolerance=float(self.position_tolerance.get())
+                    )
+                else:
+                    # 创建ODrive测试器
+                    self.tester = ODriveMotorPrecisionTester(
+                        encoder_reader=self.encoder_reader,
+                        odrive_controller=self.odrive_controller,
+                        reduction_ratio=reduction_ratio,
+                        internal_motor_param=internal_motor_param,
+                        user_description=user_description,
+                        test_positions=positions,
+                        step_interval=step_interval,
+                        gui_callback=self.update_from_test,
+                        position_tolerance=float(self.position_tolerance.get())
+                    )
                 
             else:
                 # 速度模式
@@ -622,6 +751,7 @@ class MotorPrecisionGUI:
             self.error_count = 0
             self.error_count_var.set("0")
             self.actual_step.set("--")
+            self.angle_error.set("--")
             
             # 更新按钮状态
             self.start_button.config(state=tk.DISABLED)
@@ -654,7 +784,7 @@ class MotorPrecisionGUI:
     def test_finished(self):
         """测试完成后的清理工作"""
         self.is_testing = False
-        if self.esp32_connected and self.encoder_connected:
+        if self.motor_connected and self.encoder_connected:
             self.start_button.config(state=tk.NORMAL)
         else:
             self.start_button.config(state=tk.DISABLED)
@@ -680,14 +810,14 @@ class MotorPrecisionGUI:
             # 实时角度显示一直保持运行，无需恢复
                 
             # 更新按钮状态
-            if self.esp32_connected and self.encoder_connected:
+            if self.motor_connected and self.encoder_connected:
                 self.start_button.config(state=tk.NORMAL)
             self.stop_button.config(state=tk.DISABLED)
             
     def update_from_test(self, position, angle, error=None, progress=None):
         """从测试线程接收更新"""
         def update_gui():
-            self.current_position.set(f"{position}")
+            # 这里position是电机内部位置，不需要单独显示，因为已经在实时数据中显示了
             self.encoder_angle.set(f"{angle:.3f}°")
             
             # 计算实际步长
@@ -755,25 +885,15 @@ class MotorPrecisionGUI:
             errors = self.real_time_data['errors']
             cumulative_errors = self.real_time_data['cumulative_errors']
             
-            # 更新角度变化误差曲线（跳过第一个点，因为第一个点没有误差）
-            print(f"DEBUG: 数组长度 - angles: {len(angles)}, errors: {len(errors)}, cumulative_errors: {len(cumulative_errors)}")
-            if len(errors) > 0:
-                print(f"DEBUG: errors内容: {errors}")
-            if len(errors) > 0 and len(angles) > len(errors):
-                # errors数组比angles数组少1个元素（第一个点没有误差）
-                angle_error_x = angles[1:len(errors)+1]  # 从第二个角度开始，匹配误差数据长度
-                print(f"DEBUG: 蓝色曲线数据 - X: {angle_error_x}, Y: {errors}")
+            # 更新角度误差曲线
+            if len(errors) > 0 and len(angles) >= len(errors):
+                angle_error_x = angles[-len(errors):]  # 使用对应的编码器角度作为X轴
                 if len(angle_error_x) == len(errors):
                     self.angle_error_line.set_data(angle_error_x, errors)
-                    print(f"DEBUG: 蓝色曲线已更新！")
-                else:
-                    print(f"DEBUG: 蓝色曲线长度不匹配 - X: {len(angle_error_x)}, Y: {len(errors)}")
-            else:
-                print(f"DEBUG: 蓝色曲线条件不满足 - errors长度: {len(errors)}, angles长度: {len(angles)}, 条件: {len(angles) > len(errors)}")
             
             # 更新累积误差曲线
             if len(cumulative_errors) > 0 and len(angles) >= len(cumulative_errors):
-                cumulative_error_x = angles[:len(cumulative_errors)]  # 确保长度匹配
+                cumulative_error_x = angles[-len(cumulative_errors):]  # 确保长度匹配
                 if len(cumulative_error_x) == len(cumulative_errors):
                     self.cumulative_error_line.set_data(cumulative_error_x, cumulative_errors)
             
@@ -792,31 +912,47 @@ class MotorPrecisionGUI:
             
     def enable_motor(self):
         """使能电机"""
-        if not self.esp32_connected or not self.motor_controller:
-            self.logger.error("ESP32未连接，无法使能电机")
+        if not self.motor_connected:
+            self.logger.error("电机控制器未连接，无法使能电机")
             return
             
         try:
-            success, msg = self.motor_controller.enable_motor()
-            if success:
-                self.logger.info("电机使能成功")
-            else:
-                self.logger.error(f"电机使能失败: {msg}")
+            control_type = self.motor_control_type.get()
+            if control_type == "网页API":
+                success, msg = self.motor_controller.enable_motor()
+                if success:
+                    self.logger.info("电机使能成功")
+                else:
+                    self.logger.error(f"电机使能失败: {msg}")
+            else:  # ODrive
+                success = self.odrive_controller.enable_motor()
+                if success:
+                    self.logger.info("电机使能成功")
+                else:
+                    self.logger.error("电机使能失败")
         except Exception as e:
             self.logger.error(f"使能电机时发生错误: {str(e)}")
             
     def disable_motor(self):
         """失能电机"""
-        if not self.esp32_connected or not self.motor_controller:
-            self.logger.error("ESP32未连接，无法失能电机")
+        if not self.motor_connected:
+            self.logger.error("电机控制器未连接，无法失能电机")
             return
             
         try:
-            success, msg = self.motor_controller.disable_motor()
-            if success:
-                self.logger.info("电机失能成功")
-            else:
-                self.logger.error(f"电机失能失败: {msg}")
+            control_type = self.motor_control_type.get()
+            if control_type == "网页API":
+                success, msg = self.motor_controller.disable_motor()
+                if success:
+                    self.logger.info("电机失能成功")
+                else:
+                    self.logger.error(f"电机失能失败: {msg}")
+            else:  # ODrive
+                success = self.odrive_controller.disable_motor()
+                if success:
+                    self.logger.info("电机失能成功")
+                else:
+                    self.logger.error("电机失能失败")
         except Exception as e:
             self.logger.error(f"失能电机时发生错误: {str(e)}")
             
@@ -842,31 +978,58 @@ class MotorPrecisionGUI:
             
             self.logger.info(f"开始移动到位置: {position}")
             
-            # 检查ESP32连接状态
-            if not self.esp32_connected or not self.motor_controller:
-                messagebox.showerror("连接错误", "请先连接ESP32")
+            # 检查电机控制器连接状态
+            if not self.motor_connected:
+                messagebox.showerror("连接错误", "请先连接电机控制器")
                 return
             
-            controller = self.motor_controller
+            control_type = self.motor_control_type.get()
             
-            # 1. 使能电机
-            success, msg = controller.enable_motor()
-            if not success:
-                self.logger.error(f"使能电机失败: {msg}")
-                messagebox.showerror("操作失败", f"使能电机失败: {msg}")
-                return
-            
-            self.logger.info("电机使能成功")
-            time.sleep(0.5)  # 等待使能完成
-            
-            # 2. 移动到目标位置
-            success, msg = controller.set_position(position)
-            if success:
-                self.logger.info(f"位置设置命令发送成功，移动到: {position}")
-                messagebox.showinfo("操作成功", f"电机正在移动到位置: {position}")
-            else:
-                self.logger.error(f"设置位置失败: {msg}")
-                messagebox.showerror("操作失败", f"设置位置失败: {msg}")
+            if control_type == "网页API":
+                # 1. 使能电机
+                success, msg = self.motor_controller.enable_motor()
+                if not success:
+                    self.logger.error(f"使能电机失败: {msg}")
+                    messagebox.showerror("操作失败", f"使能电机失败: {msg}")
+                    return
+                
+                self.logger.info("电机使能成功")
+                time.sleep(0.5)  # 等待使能完成
+                
+                # 2. 移动到目标位置
+                success, msg = self.motor_controller.set_position(position)
+                if success:
+                    self.logger.info(f"位置设置命令发送成功，移动到: {position}")
+                    messagebox.showinfo("操作成功", f"电机正在移动到位置: {position}")
+                else:
+                    self.logger.error(f"设置位置失败: {msg}")
+                    messagebox.showerror("操作失败", f"设置位置失败: {msg}")
+            else:  # ODrive
+                # 1. 设置位置模式
+                success = self.odrive_controller.set_position_mode()
+                if not success:
+                    self.logger.error("设置位置模式失败")
+                    messagebox.showerror("操作失败", "设置位置模式失败")
+                    return
+                
+                # 2. 使能电机
+                success = self.odrive_controller.enable_motor()
+                if not success:
+                    self.logger.error("使能电机失败")
+                    messagebox.showerror("操作失败", "使能电机失败")
+                    return
+                
+                self.logger.info("电机使能成功")
+                time.sleep(0.5)  # 等待使能完成
+                
+                # 3. 移动到目标位置
+                success = self.odrive_controller.set_position(position)
+                if success:
+                    self.logger.info(f"位置设置命令发送成功，移动到: {position}")
+                    messagebox.showinfo("操作成功", f"电机正在移动到位置: {position}")
+                else:
+                    self.logger.error("设置位置失败")
+                    messagebox.showerror("操作失败", "设置位置失败")
             
             # 3. 等待一段时间后失能电机（可选）
             # 注意：这里不自动失能，让用户手动控制
@@ -878,42 +1041,91 @@ class MotorPrecisionGUI:
     def clear_motor_errors(self):
         """清除电机错误"""
         try:
-            controller = MotorController(self.esp32_ip.get())
-            success, msg = controller.clear_errors()
-            if success:
-                self.logger.info("电机错误清除成功")
-                messagebox.showinfo("操作成功", "电机错误已清除")
-            else:
-                self.logger.error(f"清除电机错误失败: {msg}")
-                messagebox.showerror("操作失败", f"清除电机错误失败: {msg}")
+            if not self.motor_connected:
+                self.logger.error("电机控制器未连接，无法清除错误")
+                messagebox.showerror("连接错误", "请先连接电机控制器")
+                return
+            
+            control_type = self.motor_control_type.get()
+            if control_type == "网页API":
+                success, msg = self.motor_controller.clear_errors()
+                if success:
+                    self.logger.info("电机错误清除成功")
+                    messagebox.showinfo("操作成功", "电机错误已清除")
+                else:
+                    self.logger.error(f"清除电机错误失败: {msg}")
+                    messagebox.showerror("操作失败", f"清除电机错误失败: {msg}")
+            else:  # ODrive
+                success = self.odrive_controller.clear_errors()
+                if success:
+                    self.logger.info("电机错误清除成功")
+                    messagebox.showinfo("操作成功", "电机错误已清除")
+                else:
+                    self.logger.error("清除电机错误失败")
+                    messagebox.showerror("操作失败", "清除电机错误失败")
         except Exception as e:
             self.logger.error(f"清除电机错误时发生错误: {str(e)}")
             messagebox.showerror("操作错误", f"清除电机错误时发生错误: {str(e)}")
     
     def connect_devices(self):
-        """连接ESP32和编码器"""
+        """连接电机控制器和编码器"""
         self.logger.info("开始连接设备...")
         
-        # 连接ESP32
-        try:
-            self.motor_controller = MotorController(self.esp32_ip.get())
-            # 尝试连接测试
-            success, msg = self.motor_controller.get_motor_status()
-            if success:
-                self.esp32_connected = True
-                self.esp32_status.set("已连接")
-                self.esp32_status_label.config(foreground="green")
-                self.logger.info(f"ESP32连接成功: {self.esp32_ip.get()}")
-            else:
-                self.esp32_connected = False
-                self.esp32_status.set("连接失败")
-                self.esp32_status_label.config(foreground="red")
-                self.logger.error(f"ESP32连接失败: {msg}")
-        except Exception as e:
-            self.esp32_connected = False
-            self.esp32_status.set("连接错误")
-            self.esp32_status_label.config(foreground="red")
-            self.logger.error(f"ESP32连接错误: {str(e)}")
+        # 根据控制类型连接不同的电机控制器
+        control_type = self.motor_control_type.get()
+        
+        if control_type == "网页API":
+            # 连接ESP32
+            try:
+                self.motor_controller = MotorController(self.esp32_ip.get())
+                # 尝试连接测试
+                success, msg = self.motor_controller.get_motor_status()
+                if success:
+                    self.motor_connected = True
+                    self.motor_status.set("已连接")
+                    self.motor_status_label.config(foreground="green")
+                    self.logger.info(f"ESP32连接成功: {self.esp32_ip.get()}")
+                    
+                    # 启动实时数据读取
+                    self.start_real_time_reading()
+                else:
+                    self.motor_connected = False
+                    self.motor_status.set("连接失败")
+                    self.motor_status_label.config(foreground="red")
+                    self.logger.error(f"ESP32连接失败: {msg}")
+            except Exception as e:
+                self.motor_connected = False
+                self.motor_status.set("连接错误")
+                self.motor_status_label.config(foreground="red")
+                self.logger.error(f"ESP32连接错误: {str(e)}")
+        else:
+            # 连接ODrive
+            try:
+                axis_id = int(self.odrive_axis_id.get())
+                self.odrive_controller = ODriveMotorController(axis_id=axis_id)
+                if self.odrive_controller.connect():
+                    self.motor_connected = True
+                    self.motor_status.set("已连接")
+                    self.motor_status_label.config(foreground="green")
+                    self.logger.info(f"ODrive连接成功，轴ID: {axis_id}")
+                    
+                    # 启动实时数据读取
+                    self.start_real_time_reading()
+                else:
+                    self.motor_connected = False
+                    self.motor_status.set("连接失败")
+                    self.motor_status_label.config(foreground="red")
+                    self.logger.error("ODrive连接失败")
+            except ValueError:
+                self.motor_connected = False
+                self.motor_status.set("轴ID错误")
+                self.motor_status_label.config(foreground="red")
+                self.logger.error("ODrive轴ID必须是数字")
+            except Exception as e:
+                self.motor_connected = False
+                self.motor_status.set("连接错误")
+                self.motor_status_label.config(foreground="red")
+                self.logger.error(f"ODrive连接错误: {str(e)}")
         
         # 连接编码器
         try:
@@ -928,7 +1140,7 @@ class MotorPrecisionGUI:
                     self.encoder_status_label.config(foreground="green")
                     self.logger.info(f"编码器连接成功: {self.encoder_port.get()}")
                     
-                    # 启动实时角度读取
+                    # 启动实时数据读取
                     self.start_real_time_reading()
                 else:
                     self.encoder_connected = False
@@ -947,38 +1159,49 @@ class MotorPrecisionGUI:
             self.logger.error(f"编码器连接错误: {str(e)}")
         
         # 更新按钮状态
-        if self.esp32_connected or self.encoder_connected:
+        if self.motor_connected or self.encoder_connected:
             self.connect_button.config(state=tk.DISABLED)
             self.disconnect_button.config(state=tk.NORMAL)
         
         # 根据连接状态更新其他按钮
-        if self.esp32_connected:
+        if self.motor_connected:
             self.enable_button.config(state=tk.NORMAL)
             self.disable_button.config(state=tk.NORMAL)
             self.move_to_position_button.config(state=tk.NORMAL)
             self.clear_errors_button.config(state=tk.NORMAL)
         
-        if self.esp32_connected and self.encoder_connected:
+        if self.motor_connected and self.encoder_connected:
             self.start_button.config(state=tk.NORMAL)
     
     def disconnect_devices(self):
-        """断开ESP32和编码器连接"""
+        """断开电机控制器和编码器连接"""
         self.logger.info("断开设备连接...")
         
         # 停止实时读取
         self.stop_real_time_reading()
         
-        # 断开ESP32连接
+        # 断开电机控制器连接
         if self.motor_controller:
             try:
                 # 可以添加断开连接的清理代码
                 self.motor_controller = None
-                self.esp32_connected = False
-                self.esp32_status.set("未连接")
-                self.esp32_status_label.config(foreground="red")
+                self.motor_connected = False
+                self.motor_status.set("未连接")
+                self.motor_status_label.config(foreground="red")
                 self.logger.info("ESP32连接已断开")
             except Exception as e:
                 self.logger.error(f"断开ESP32连接时发生错误: {str(e)}")
+        
+        if self.odrive_controller:
+            try:
+                self.odrive_controller.disconnect()
+                self.odrive_controller = None
+                self.motor_connected = False
+                self.motor_status.set("未连接")
+                self.motor_status_label.config(foreground="red")
+                self.logger.info("ODrive连接已断开")
+            except Exception as e:
+                self.logger.error(f"断开ODrive连接时发生错误: {str(e)}")
         
         # 断开编码器连接
         if self.encoder_reader:
@@ -1003,37 +1226,65 @@ class MotorPrecisionGUI:
         
         # 清空实时数据显示
         self.encoder_angle.set("--")
+        self.motor_position.set("--")
+        self.angle_error.set("--")
+        self.error_count_var.set("0")
     
     def start_real_time_reading(self):
-        """启动实时编码器角度读取"""
-        if self.encoder_connected and not self.real_time_running:
+        """启动实时数据读取"""
+        if (self.encoder_connected or self.motor_connected) and not self.real_time_running:
             self.real_time_running = True
             self.real_time_thread = threading.Thread(target=self.real_time_reading_thread)
             self.real_time_thread.daemon = True
             self.real_time_thread.start()
-            self.logger.info("启动实时角度读取")
+            self.logger.info("启动实时数据读取")
     
     def stop_real_time_reading(self):
-        """停止实时编码器角度读取"""
+        """停止实时数据读取"""
         if self.real_time_running:
             self.real_time_running = False
-            self.logger.info("停止实时角度读取")
+            self.logger.info("停止实时数据读取")
     
     def real_time_reading_thread(self):
-        """实时读取编码器角度的后台线程"""
+        """实时读取编码器角度和电机位置的后台线程"""
         import time
-        while self.real_time_running and self.encoder_connected:
+        while self.real_time_running and (self.encoder_connected or self.motor_connected):
             try:
+                encoder_angle = None
+                motor_position = None
+                motor_angle = None
+                
+                # 读取编码器角度
                 if self.encoder_reader:
-                    angle = self.encoder_reader.read_angle()
-                    if angle is not None:
+                    encoder_angle = self.encoder_reader.read_angle()
+                    if encoder_angle is not None:
                         # 更新GUI显示
-                        self.root.after(0, lambda a=angle: self.encoder_angle.set(f"{a:.3f}°"))
-                    time.sleep(0.1)  # 每100ms读取一次
-                else:
-                    break
+                        self.root.after(0, lambda a=encoder_angle: self.encoder_angle.set(f"{a:.3f}°"))
+                
+                # 读取电机内部位置
+                if self.motor_connected:
+                    motor_position = self.get_motor_position()
+                    if motor_position is not None:
+                        # 更新GUI显示
+                        self.root.after(0, lambda p=motor_position: self.motor_position.set(f"{p:.3f}"))
+                        
+                        # 将电机位置转换为角度，使用与网页API相同的计算方法
+                        try:
+                            reduction_ratio = float(self.reduction_ratio.get())
+                            internal_motor_param = float(self.internal_motor_param.get())
+                            motor_angle = self.calculate_position_angle(motor_position, reduction_ratio, internal_motor_param)
+                        except ValueError:
+                            # 如果参数无效，跳过角度计算
+                            motor_angle = None
+                
+                # 实时读取线程在测试模式下不计算误差
+                # 测试模式下的误差计算由测试器的GUI回调处理
+                # 这里只负责实时监控显示
+                    
+                time.sleep(0.1)  # 每100ms读取一次
             except Exception as e:
-                self.root.after(0, lambda: self.logger.error(f"实时读取角度错误: {str(e)}"))
+                error_msg = str(e)
+                self.root.after(0, lambda msg=error_msg: self.logger.error(f"实时读取错误: {msg}"))
                 break
             
     def save_data(self):
@@ -1548,7 +1799,7 @@ class MotorPrecisionGUI:
         self.stop_real_time_reading()
         
         # 断开所有连接
-        if self.esp32_connected or self.encoder_connected:
+        if self.motor_connected or self.encoder_connected:
             self.disconnect_devices()
                 
         self.root.destroy()
@@ -1662,6 +1913,277 @@ class CustomMotorPrecisionTester(MotorPrecisionTester):
             self.gui_callback(position, result['actual_angle'], error, progress)
             
         return result
+
+class ODriveMotorPrecisionTester:
+    """基于ODrive的电机精度测试器"""
+    
+    def __init__(self, encoder_reader, odrive_controller, reduction_ratio, internal_motor_param, 
+                 user_description, test_positions, step_interval=0.8, gui_callback=None, position_tolerance=0.1):
+        self.encoder_reader = encoder_reader
+        self.odrive_controller = odrive_controller
+        self.reduction_ratio = reduction_ratio
+        self.internal_motor_param = internal_motor_param
+        self.user_description = user_description
+        self.test_positions = test_positions
+        self.step_interval = step_interval
+        self.gui_callback = gui_callback
+        self.position_tolerance = position_tolerance
+        
+        # 测试数据
+        self.test_results = []
+        self.actual_angles = []
+        self.actual_positions = []
+        self.stop_requested = False
+        
+        # 日志
+        self.logger = logging.getLogger(__name__)
+        
+    def run_test(self):
+        """运行ODrive测试"""
+        import time
+        
+        self.logger.info("=== 开始ODrive电机精度测试 ===")
+        self.logger.info(f"减速比: {self.reduction_ratio}, 内部电机参数: {self.internal_motor_param}")
+        self.logger.info(f"测试位置点: {len(self.test_positions)}个点")
+        
+        try:
+            # 配置位置控制模式
+            if not self.odrive_controller.set_position_mode():
+                self.logger.error("设置位置模式失败")
+                return False
+            
+            # 使能电机
+            if not self.odrive_controller.enable_motor():
+                self.logger.error("使能电机失败")
+                return False
+            
+            time.sleep(1)  # 等待使能完成
+            
+            # 逐个测试每个位置
+            for i, position in enumerate(self.test_positions):
+                if self.stop_requested:
+                    self.logger.info("测试被用户停止")
+                    break
+                    
+                self.logger.info(f"\n进度: {i+1}/{len(self.test_positions)}")
+                self.logger.info(f"=== 测试位置: {position} ===")
+                
+                result = self.test_single_position(position)
+                if result:
+                    self.test_results.append(result)
+                    self.actual_positions.append(position)
+                    self.actual_angles.append(result['actual_angle'])
+                else:
+                    self.logger.warning(f"位置 {position} 测试失败，跳过")
+                
+                if self.stop_requested:
+                    break
+                
+                # 测试间隔
+                if i < len(self.test_positions) - 1:
+                    time.sleep(2)
+            
+            # 失能电机
+            self.odrive_controller.disable_motor()
+            
+            if self.stop_requested:
+                self.logger.info("=== ODrive精度测试被停止 ===")
+                return False
+            else:
+                self.logger.info("=== ODrive精度测试完成 ===")
+                return True
+                
+        except Exception as e:
+            self.logger.error(f"ODrive测试过程中发生错误: {str(e)}")
+            return False
+        finally:
+            # 确保电机失能
+            self.odrive_controller.disable_motor()
+    
+    def test_single_position(self, position):
+        """测试单个位置"""
+        import time
+        
+        try:
+            # 移动到目标位置
+            if not self.odrive_controller.set_position(position):
+                self.logger.error(f"设置位置到 {position} 失败")
+                return None
+            
+            # 等待到达位置
+            max_wait_time = 5.0  # 最大等待5秒
+            start_time = time.time()
+            
+            while time.time() - start_time < max_wait_time:
+                if self.stop_requested:
+                    return None
+                
+                # 获取当前位置
+                status = self.odrive_controller.get_status()
+                if status and 'position' in status:
+                    current_pos = status['position']
+                    error = abs(current_pos - position)
+                    
+                    # 检查是否到达目标位置
+                    if error < self.position_tolerance:
+                        self.logger.info(f"到达目标位置！当前位置: {current_pos:.3f}")
+                        break
+                else:
+                    self.logger.warning("无法获取电机位置")
+                
+                time.sleep(0.1)
+            
+            # 等待位置稳定并连续读取确认
+            time.sleep(0.5)  # 等待稳定
+            
+            # 连续读取电机位置，确保稳定
+            position_readings = []
+            required_stable_readings = 5  # 需要5次连续稳定读取
+            stability_threshold = 0.001   # 位置稳定阈值
+            max_wait_time = 30.0  # 最长等待30秒
+            
+            start_time = time.time()
+            while time.time() - start_time < max_wait_time:
+                if self.stop_requested:
+                    return None
+                    
+                status = self.odrive_controller.get_status()
+                if status and 'position' in status:
+                    current_pos = status['position']
+                    position_readings.append(current_pos)
+                    
+                    # 保持最近的读取记录
+                    if len(position_readings) > required_stable_readings:
+                        position_readings.pop(0)
+                    
+                    # 检查最近的读取是否都稳定
+                    if len(position_readings) >= required_stable_readings:
+                        # 检查最近5个读数的最大差值是否小于阈值
+                        max_pos = max(position_readings)
+                        min_pos = min(position_readings)
+                        if (max_pos - min_pos) < stability_threshold:
+                            # 连续读数稳定，使用平均值
+                            final_position = sum(position_readings) / len(position_readings)
+                            self.logger.info(f"电机位置稳定: {final_position:.4f} (变化范围: {max_pos - min_pos:.4f})")
+                            break
+                
+                time.sleep(0.1)
+            else:
+                # 30秒内未达到稳定要求
+                if position_readings:
+                    final_position = sum(position_readings) / len(position_readings)
+                    if len(position_readings) >= required_stable_readings:
+                        max_pos = max(position_readings[-required_stable_readings:])
+                        min_pos = min(position_readings[-required_stable_readings:])
+                        self.logger.warning(f"电机位置30秒内未稳定，最大变化: {max_pos - min_pos:.4f}，使用平均值")
+                    else:
+                        self.logger.warning(f"电机位置30秒内未稳定，读取数不足，使用最后值")
+                else:
+                    final_position = position
+                    self.logger.warning("电机位置30秒内无有效读取，使用目标值")
+            
+            # 连续读取编码器角度，确保稳定
+            angle_readings = []
+            angle_stability_threshold = 0.01   # 角度稳定阈值（度）
+            
+            start_time = time.time()
+            while time.time() - start_time < max_wait_time:
+                if self.stop_requested:
+                    return None
+                    
+                current_angle = self.encoder_reader.read_angle()
+                if current_angle is not None:
+                    angle_readings.append(current_angle)
+                    
+                    # 保持最近的读取记录
+                    if len(angle_readings) > required_stable_readings:
+                        angle_readings.pop(0)
+                    
+                    # 检查最近的读取是否都稳定
+                    if len(angle_readings) >= required_stable_readings:
+                        # 检查最近5个读数的最大差值是否小于阈值
+                        max_angle = max(angle_readings)
+                        min_angle = min(angle_readings)
+                        angle_range = max_angle - min_angle
+                        
+                        # 处理角度跨越360度边界的情况
+                        if angle_range > 180:
+                            # 可能跨越了360度边界，重新计算
+                            normalized_angles = []
+                            base_angle = angle_readings[0]
+                            for a in angle_readings:
+                                diff = a - base_angle
+                                while diff > 180:
+                                    diff -= 360
+                                while diff < -180:
+                                    diff += 360
+                                normalized_angles.append(base_angle + diff)
+                            
+                            max_angle = max(normalized_angles)
+                            min_angle = min(normalized_angles)
+                            angle_range = max_angle - min_angle
+                        
+                        if angle_range < angle_stability_threshold:
+                            # 连续读数稳定，使用平均值
+                            angle = sum(angle_readings) / len(angle_readings)
+                            self.logger.info(f"编码器角度稳定: {angle:.3f}° (变化范围: {angle_range:.3f}°)")
+                            break
+                
+                time.sleep(0.1)
+            else:
+                # 30秒内未达到稳定要求
+                if angle_readings:
+                    angle = sum(angle_readings) / len(angle_readings)
+                    if len(angle_readings) >= required_stable_readings:
+                        max_angle = max(angle_readings[-required_stable_readings:])
+                        min_angle = min(angle_readings[-required_stable_readings:])
+                        self.logger.warning(f"编码器角度30秒内未稳定，最大变化: {max_angle - min_angle:.3f}°，使用平均值")
+                    else:
+                        self.logger.warning(f"编码器角度30秒内未稳定，读取数不足，使用最后值")
+                else:
+                    self.logger.error("编码器角度30秒内无有效读取")
+                    return None
+            
+            self.logger.info(f"目标位置: {position:.3f}, 实际位置: {final_position:.3f}, 编码器角度: {angle:.3f}°")
+            
+            result = {
+                'position': final_position,
+                'actual_angle': angle
+            }
+            
+            # GUI回调
+            if self.gui_callback:
+                error = None
+                if len(self.actual_angles) > 0:
+                    # 计算角度变化误差
+                    previous_angle = self.actual_angles[-1]
+                    actual_angle_change = angle - previous_angle
+                    # 处理360度跳变
+                    while actual_angle_change > 180:
+                        actual_angle_change -= 360
+                    while actual_angle_change < -180:
+                        actual_angle_change += 360
+                    
+                    # 计算理论角度变化
+                    previous_position = self.actual_positions[-1]
+                    position_change = final_position - previous_position
+                    angle_per_step = 360 / self.reduction_ratio / self.internal_motor_param
+                    theoretical_change = position_change * angle_per_step
+                    
+                    error = actual_angle_change - theoretical_change
+                
+                progress = len(self.actual_angles) + 1
+                self.gui_callback(final_position, angle, error, progress)
+            
+            return result
+            
+        except Exception as e:
+            self.logger.error(f"测试位置 {position} 时发生错误: {str(e)}")
+            return None
+    
+    def stop_test(self):
+        """停止测试"""
+        self.stop_requested = True
 
 def main():
     """主函数"""
