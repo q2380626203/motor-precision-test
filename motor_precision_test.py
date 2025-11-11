@@ -2,7 +2,7 @@ import requests
 import time
 import csv
 from datetime import datetime
-from 读多摩川编码器 import TamagawaEncoderReader
+from 国测时栅编码器 import GuoCeShiShanEncoderReader
 import threading
 import logging
 import matplotlib.pyplot as plt
@@ -311,7 +311,7 @@ class VelocityPrecisionTester:
     def __init__(self, encoder_port='COM43', esp32_ip="192.168.4.1", velocity=0.1, total_samples=300, sample_interval=0.1, gui_callback=None):
         # 初始化组件
         self.simple_motor_controller = SimpleMotorController(esp32_ip)
-        self.encoder_reader = TamagawaEncoderReader(encoder_port)
+        self.encoder_reader = GuoCeShiShanEncoderReader(port=encoder_port)
         
         # 速度模式参数
         self.velocity = velocity  # 外部转速(转/秒)
@@ -505,7 +505,7 @@ class MotorPrecisionTester:
     def __init__(self, encoder_port='COM43', esp32_ip="192.168.4.1", reduction_ratio=19.2434, internal_motor_param=8, enable_plot=False, enable_disable_per_position=False, angle_jump_threshold=180.0, step_interval=0.8, position_tolerance=0.1):
         # 初始化组件
         self.motor_controller = MotorController(esp32_ip)
-        self.encoder_reader = TamagawaEncoderReader(encoder_port)
+        self.encoder_reader = GuoCeShiShanEncoderReader(port=encoder_port)
         self.stability_detector = EncoderStabilityDetector()
         self.position_detector = PositionStabilityDetector(position_tolerance)
         

@@ -1,9 +1,9 @@
 {
     "esp32_ip": "192.168.4.1",
-    "encoder_port": "COM43",
+    "encoder_port": "COM9",
     "reduction_ratio": "19.247",
     "internal_motor_param": "8",
-    "user_description": "\u6d4b\u8bd5",
+    "user_description": "\u5a34\u5b2d\u762f",
     "position_tolerance": "0.1",
     "start_pos": "-5",
     "target_angle_range": "359",

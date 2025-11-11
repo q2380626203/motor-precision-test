@@ -11,7 +11,7 @@ import logging
 import time
 import os
 import re
-from motor_precision_test import MotorPrecisionTester, MotorController, TamagawaEncoderReader, VelocityPrecisionTester
+from motor_precision_test import MotorPrecisionTester, MotorController, GuoCeShiShanEncoderReader, VelocityPrecisionTester
 from odrive_motor_controller import ODriveMotorController
 import json
 
@@ -1129,7 +1129,7 @@ class MotorPrecisionGUI:
         
         # 连接编码器
         try:
-            self.encoder_reader = TamagawaEncoderReader(self.encoder_port.get())
+            self.encoder_reader = GuoCeShiShanEncoderReader(port=self.encoder_port.get())
             # 先建立串口连接
             if self.encoder_reader.connect():
                 # 尝试读取测试
